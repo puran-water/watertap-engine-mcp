@@ -29,7 +29,7 @@ The three pieces are solved in series (the chain has no recycle, so the series s
    completely mixed digester), built through ``apply_template`` / ``ModelBuilder`` and solved by the server's
    ``HygienePipeline`` at the STAGE-(b) rated geometry (the rating geometry contract refuses without its sizing
    reference). The steady-state ADM1 is multi-branch: every trophic group X_j = 0 satisfies its own balance, so a
-   cold solve can land on a washout root that is UNSTABLE (the group would invade) -- Terminus 2026-09-29 landed
+   cold solve can land on a washout root that is UNSTABLE (the group would invade) -- a lipid-rich case (2026-09-29) landed
    on X_fa ~ 1e-18 with 28.5 kg COD/m3 LCFA and a 'sour' pH 6.2. The hygiene is CONTINUATION in feed strength:
    the whole feed (organics, nutrients, strong ions) is diluted by lambda0, solved from the server's healthy seed,
    and walked to lambda = 1 by warm-started solves; every step is recorded. A branch that folds before lambda = 1
@@ -55,6 +55,14 @@ import time
 import uuid
 from typing import Any, Dict, List
 SINGLE_CSTR_TEMPLATES = frozenset({'adm1_uasb', 'adm1_cstr'})
+KERNEL_TEMPLATES = frozenset({'adm1_cstr', 'adm1_cstr_retained'})
+RETAINED_TEMPLATE = 'adm1_cstr_retained'
+RETENTION_KEYS = ('recycle_ratio', 'particulate_passage', 'waste_flow_m3_per_day')
+NATIVE_TEMPLATES = SINGLE_CSTR_TEMPLATES | KERNEL_TEMPLATES
+
+def _retained_ids():
+    from watertap_engine_mcp.templates.adm1 import RetainedCSTRTemplateUnits
+    return RetainedCSTRTemplateUnits()
 ADM1_BIOMASS = ('X_su', 'X_aa', 'X_fa', 'X_c4', 'X_pro', 'X_ac', 'X_h2')
 SRB_BIOMASS = ('X_hSRB', 'X_aSRB', 'X_pSRB', 'X_c4SRB')
 SRB_INOCULUM_SULFATE_KG_S_M3 = 1e-06
@@ -121,6 +129,22 @@ def _copy_shared_values(core_model, model) -> int:
         target.set_value(value, skip_validation=True)
         copied += 1
     return copied
+HEADSPACE_GAUGE_RULING_ID = 'HOUSE-DIGESTER-HEADSPACE-AT-DECLARED-ROOF-GAUGE-20261123'
+COVER_HEADSPACE_RULE = "a digester's gas space is held at the site pressure plus its roof's or cover's stated gauge: the vapour pressure fixed there and WaterTAP's k_p back-pressure relation (flow_vol_vap) deactivated, never the k_p default's result (" + HEADSPACE_GAUGE_RULING_ID + ')'
+COVER_HEADSPACE_PLAUSIBLE_PA = (55000.0, 120000.0)
+
+def hold_cover_headspace(digester, pressure_pa: float) -> list:
+    """`COVER_HEADSPACE_RULE` on a built digester: each time point's vapour pressure fixed at ``pressure_pa`` (its lower
+    bound eased to it where the build's floor sits above) and its ``flow_vol_vap`` deactivated; the names held."""
+    held = []
+    for t in digester.vapor_phase:
+        pressure = digester.vapor_phase[t].pressure
+        if pressure.lb is not None and float(pressure.lb) > pressure_pa:
+            pressure.setlb(pressure_pa)
+        pressure.fix(pressure_pa)
+        digester.flow_vol_vap[t].deactivate()
+        held.append(pressure.name)
+    return held
 
 def _unfixed_values(model) -> Dict[str, float]:
     """``{Var name: value}`` of every unfixed Var of a solved model: what a warm start copies back (`_copy_shared_values`
@@ -128,12 +152,29 @@ def _unfixed_values(model) -> Dict[str, float]:
     import pyomo.environ as pyo
     return {var.name: float(var.value) for var in model.component_data_objects(pyo.Var, descend_into=True) if not var.fixed and var.value is not None}
 WARM_START_RULING_ID = 'HOUSE-NATIVE-SOLVE-WARM-START-FINAL-BRACKET-20261012'
+WARM_ADMITTED_BASIN_RULE = "a warm start naming the previous answer's admitted basin accepts a landing of the same classification whose sour signals are among that answer's"
 WARM_STATE_SCHEMA = 'native_digestion_warm_state/v1'
+PRIOR_WALK_WARM_START_RULING_ID = 'HOUSE-NATIVE-DIGESTER-WARM-START-ACROSS-WALKS-20261123'
+PRIOR_WALK_GEOMETRY_KEYS = ('volume_liquid_m3', 'volume_vapor_m3', 'headspace_wetted_area_m2', 'retention')
+PRIOR_WALK_WARM_START_RULE = "a prior walk's warm start may differ from the request in its rated geometry only (named in native_start.geometry_moved); one that does not map onto the built model falls back to the cold route by name"
 
-def warm_structure(*, engine_template_name: str, feed_components, sulfur_iron: bool, organic_sulfur: bool, microaeration: bool, volume_liquid_m3: float, volume_vapor_m3: float, headspace_wetted_area_m2) -> Dict[str, Any]:
+def warm_structure(*, engine_template_name: str, feed_components, sulfur_iron: bool, organic_sulfur: bool, microaeration: bool, volume_liquid_m3: float, volume_vapor_m3: float, headspace_wetted_area_m2, retention: Dict[str, Any] | None=None) -> Dict[str, Any]:
     """What a previous answer must share with this request for its values to be a warm start: the same preset and
-    variant (S/Fe, organic sulfur, micro-aeration), the same feed components, and the same rated geometry."""
-    return {'schema': WARM_STATE_SCHEMA, 'engine_template_name': str(engine_template_name), 'variant': {'sulfur_iron': bool(sulfur_iron), 'organic_sulfur': bool(organic_sulfur), 'microaeration': bool(microaeration)}, 'feed_components': sorted(feed_components), 'volume_liquid_m3': float(volume_liquid_m3), 'volume_vapor_m3': float(volume_vapor_m3), 'headspace_wetted_area_m2': None if headspace_wetted_area_m2 is None else float(headspace_wetted_area_m2)}
+    variant (S/Fe, organic sulfur, micro-aeration), the same feed components, and the same rated geometry (with the
+    retained digester's stated retention)."""
+    structure = {'schema': WARM_STATE_SCHEMA, 'engine_template_name': str(engine_template_name), 'variant': {'sulfur_iron': bool(sulfur_iron), 'organic_sulfur': bool(organic_sulfur), 'microaeration': bool(microaeration)}, 'feed_components': sorted(feed_components), 'volume_liquid_m3': float(volume_liquid_m3), 'volume_vapor_m3': float(volume_vapor_m3), 'headspace_wetted_area_m2': None if headspace_wetted_area_m2 is None else float(headspace_wetted_area_m2)}
+    if retention is not None:
+        structure['retention'] = {k: float(retention[k]) for k in RETENTION_KEYS}
+    return structure
+
+def warm_landing_accepted(landed: Dict[str, Any], warm_start: Dict[str, Any] | None) -> bool:
+    """A warm landing is accepted on a healthy basin; with the previous answer's ``admitted_basin``
+    (WARM_ADMITTED_BASIN_RULE) also on one of the same classification whose sour signals are among that answer's."""
+    if landed.get('is_healthy', False):
+        return True
+    admitted = (warm_start or {}).get('admitted_basin') or {}
+    codes = landed.get('sour_signal_codes')
+    return bool(admitted) and landed.get('classification') == admitted.get('classification') and (codes is not None) and (set(codes) <= set(admitted.get('sour_signal_codes') or ()))
 
 def _warm_mismatch(warm_start, structure: Dict[str, Any]) -> str | None:
     """Why ``warm_start`` cannot start this request (None when it can)."""
@@ -141,9 +182,19 @@ def _warm_mismatch(warm_start, structure: Dict[str, Any]) -> str | None:
         return 'the warm start carries no solved values'
     previous = warm_start.get('structure')
     if previous != structure:
-        differ = sorted((k for k in set(structure) | set(previous or {}) if (previous or {}).get(k) != structure.get(k)))
-        return f"the model structure differs from the previous answer's ({', '.join(differ)})"
+        free = PRIOR_WALK_GEOMETRY_KEYS if warm_start.get('prior_walk') else ()
+        differ = sorted((k for k in set(structure) | set(previous or {}) if k not in free and (previous or {}).get(k) != structure.get(k)))
+        if differ:
+            return f"the model structure differs from the previous answer's ({', '.join(differ)})"
     return None
+
+def warm_geometry_moved(warm_start, structure: Dict[str, Any]) -> List[str]:
+    """The rated geometry a prior walk's warm start was solved at that this request moved (PRIOR_WALK_WARM_START_RULE);
+    empty for any other start."""
+    if not isinstance(warm_start, dict) or not warm_start.get('prior_walk'):
+        return []
+    previous = warm_start.get('structure') or {}
+    return sorted((k for k in PRIOR_WALK_GEOMETRY_KEYS if previous.get(k) != structure.get(k)))
 
 def _warm_from_values(pipeline, model, values) -> tuple:
     """A WARM START (`WARM_START_RULING_ID`): the hygiene pipeline's DOF check and scaling on ``model``, every unfixed
@@ -151,7 +202,7 @@ def _warm_from_values(pipeline, model, values) -> tuple:
     post-solve diagnostics the staged starts gate on; ``(ok, message)``.
 
     The pipeline's INITIALIZATION is run only where the previous answer does not cover every unfixed Var of the model:
-    where it does, the copy overwrites every value the initialization would set (Napier 12 TPD, 2026-10-13: 546 of 546
+    where it does, the copy overwrites every value the initialization would set (a 12 TPD grass case, 2026-10-13: 546 of 546
     Vars, and the initialization took 96 of a warm start's 116 s; the warm IPOPT solve 4 s)."""
     import pyomo.environ as pyo
     from watertap.core.solvers import get_solver
@@ -192,6 +243,113 @@ def _staged_from_core(pipeline, model, core_model) -> tuple:
         return (bool(getattr(result, 'success', False)), f'{failed}; warm re-solve from the core answer ({copied} values, STAGED_WARM_OPTIONS): {getattr(result, 'message', '')}')
     result = pipeline.run_post_solve_diagnostics()
     return (bool(getattr(result, 'success', False)), f'staged start ({copied} values from the core start): {getattr(result, 'message', '')}')
+RETAINED_START_RULE = "adm1_cstr_retained starts from adm1_cstr's answer to the same request (the retained digester at passage 1 is that digester, whatever the recycle and waste), seeded exactly and walked down the particulate passage to the stated one by warm solves"
+RETAINED_ION_FLOW_RULE = "the kernel's carried Na/Ca/SO4 are molar flows over the digester's own flow; through a retained digester (feed plus sludge return) they are the feed's times (1 + recycle ratio)"
+RETAINED_PASSAGE_STEPS_PER_DECADE = 4
+RETAINED_WARM_OPTION_SETS = (('STAGED_WARM_OPTIONS', STAGED_WARM_OPTIONS), ('continuation', {'bound_push': 1e-08, 'mu_init': 1e-06, 'warm_start_init_point': 'yes', 'max_iter': 500}))
+RETAINED_PASSAGE_MAX_HALVINGS = 6
+RETAINED_BRANCH_CROSSING_RULE = "[CODE] native_digestion.RETAINED_BRANCH_CROSSING_RULE: a passage walk that loses the methanogenic branch records where (held to, lost at, the last healthy state's limiting factors), lands the root at the lost passage from an acidified seed and walks the rest of the passage on it; the sour-root exclusion runs again at the stated passage; a sour answer is refused unless the node's inhibited steady state is ruled admitted"
+RETAINED_CROSSING_SEEDS = ((5.0, 0.5), (15.0, 0.25))
+RETAINED_CROSSING_OPTION_SETS = RETAINED_WARM_OPTION_SETS + (('cold', {'max_iter': 3000}),)
+RETAINED_INHIBITION_DETOUR_RULE = "[CODE] native_digestion.RETAINED_INHIBITION_DETOUR_RULE: a passage walk that loses the methanogenic branch first walks around the fold: the acetoclasts' inhibition constants raised at the last passage held, the rest of the passage walked with them raised, then walked back to exactly their stated values at the stated passage, so the answer is a root of the unmodified equations; a failed leg puts back the last healthy state and the crossing follows"
+RETAINED_DETOUR_PARAMETERS = ('KI_nh3', 'KI_K')
+RETAINED_DETOUR_RELAX_FACTOR = 10.0
+RETAINED_DETOUR_STEPS_PER_DECADE = 4
+RETAINED_BLEND_START_RULE = "where no continuation is stated, the retained digester's adm1_cstr stepping stone starts as a composition homotopy from the preset's default feed (no inoculum, no buffer) to the request's feed; a refused blend start falls back to the dilute plan; a lost branch is refused by name"
+RETAINED_BLEND_STEPS = (0.1, 0.2, 0.35, 0.5, 0.65, 0.8, 0.9, 1.0)
+
+def retained_blend_continuation(held: Dict[str, float] | None=None) -> Dict[str, Any]:
+    """RETAINED_BLEND_START_RULE's continuation: the preset's default feed as the composition homotopy's start; with
+    ``held`` (RETAINED_PHOSPHATE_HOLD_RULE) those feed states of the default feed are not blended out."""
+    from watertap_engine_mcp.templates.adm1 import ADM1DigestionConfig, DEFAULT_ADM1_FEED_CONC_KG_M3
+    config = ADM1DigestionConfig()
+    plan = {'lambda0': 0.0, 'steps': list(RETAINED_BLEND_STEPS), 'inoculum_kg_cod_m3': 0.0, 'buffer_share': 0.0, 'blend_from': {'conc_kg_m3': {k: float(v) for k, v in DEFAULT_ADM1_FEED_CONC_KG_M3.items()}, 'cations_kmol_m3': float(config.feed_cations_kmol_m3), 'anions_kmol_m3': float(config.feed_anions_kmol_m3), 'source': "[CODE] native_digestion.RETAINED_BLEND_START_RULE: templates.adm1.DEFAULT_ADM1_FEED_CONC_KG_M3 with ADM1DigestionConfig's strong-ion lumps"}, 'source': f'[CODE] native_digestion.RETAINED_BLEND_START_RULE: {RETAINED_BLEND_START_RULE}'}
+    if held:
+        plan['held_conc_kg_m3'] = {k: float(v) for k, v in held.items()}
+        plan['source'] += f'; [CODE] native_digestion.RETAINED_PHOSPHATE_HOLD_RULE: {RETAINED_PHOSPHATE_HOLD_RULE}'
+    return plan
+RETAINED_PHOSPHATE_HOLD_RULE = "where the retained digester's default-feed stepping stone loses its branch, it is asked again with the default feed's phosphate held on the feed, the retained flowsheet built and walked to its passage with it held, and the held phosphate then walked out at the stated passage; the answer is the request's feed"
+RETAINED_PHOSPHATE_HOLD_STATE = 'S_IP'
+RETAINED_HOLD_WITHDRAWAL_SHARES = (0.75, 0.5, 0.3, 0.15, 0.05, 0.0)
+
+def retained_phosphate_hold() -> Dict[str, float]:
+    """RETAINED_PHOSPHATE_HOLD_RULE's held state: the default feed's own phosphate (kg P/m3)."""
+    from watertap_engine_mcp.templates.adm1 import DEFAULT_ADM1_FEED_CONC_KG_M3
+    return {RETAINED_PHOSPHATE_HOLD_STATE: float(DEFAULT_ADM1_FEED_CONC_KG_M3[RETAINED_PHOSPHATE_HOLD_STATE])}
+
+def _state_values(state, pyo) -> Dict[str, Any]:
+    return {'flow_vol': float(pyo.value(state.flow_vol)), 'temperature': float(pyo.value(state.temperature)), 'pressure': float(pyo.value(state.pressure)), 'cations': float(pyo.value(state.cations)), 'anions': float(pyo.value(state.anions)), 'conc': {j: float(pyo.value(state.conc_mass_comp[j])) for j in state.conc_mass_comp}}
+
+def _set_state(state, values: Dict[str, Any], *, flow_m3_s: float | None=None) -> None:
+    """Set an unfixed liquid state block's state variables (a fixed one -- the feed -- is never touched)."""
+    for name in ('temperature', 'pressure', 'cations', 'anions'):
+        var = getattr(state, name)
+        if not var.fixed:
+            var.set_value(values[name], skip_validation=True)
+    if not state.flow_vol.fixed:
+        state.flow_vol.set_value(values['flow_vol'] if flow_m3_s is None else flow_m3_s, skip_validation=True)
+    for j, c in values['conc'].items():
+        if j in state.conc_mass_comp and (not state.conc_mass_comp[j].fixed):
+            state.conc_mass_comp[j].set_value(c, skip_validation=True)
+
+def seed_retained_from_cstr(units, retention: Dict[str, float], flow_m3_d: float, pyo) -> Dict[str, Any]:
+    """RETAINED_START_RULE's seed, after the adm1_cstr answer's values are copied by name onto the retained flowsheet:
+    every particulate overflow split set to the soluble one (p = 1, the splits stay FIXED; the caller walks them to the
+    stated passage) and every new stream's state set from the digester's solved contents and the stated hydraulics.
+    Returns the stated particulate splits (the template's own fixed values, restored by the walk) and the solvent split."""
+    ids = _retained_ids()
+    feed, mixer, digester = (units[ids.feed], units[ids.mixer], units[ids.digester])
+    settler, splitter = (units[ids.settler], units[ids.sludge])
+    q = float(flow_m3_d) / 86400.0
+    r, w = (float(retention['recycle_ratio']), float(retention['waste_flow_m3_per_day']) / 86400.0)
+    split = settler.split_fraction
+    soluble = float(pyo.value(split[0, 'overflow', 'H2O']))
+    stated = {j: float(pyo.value(split[0, 'overflow', j])) for j in settler.config.property_package.component_list if j.startswith('X_')}
+    for j in stated:
+        split[0, 'overflow', j].set_value(soluble)
+    contents = _state_values(digester.liquid_phase.properties_out[0], pyo)
+    fed = _state_values(feed.properties[0], pyo)
+    mixed = {**contents, 'conc': {j: (fed['conc'][j] + r * contents['conc'][j]) / (1.0 + r) for j in contents['conc']}, 'cations': (fed['cations'] + r * contents['cations']) / (1.0 + r), 'anions': (fed['anions'] + r * contents['anions']) / (1.0 + r), 'temperature': (fed['temperature'] + r * contents['temperature']) / (1.0 + r)}
+    q_dig = q * (1.0 + r)
+    _set_state(mixer.feed_water_state[0], fed)
+    _set_state(mixer.recycle_state[0], contents, flow_m3_s=r * q)
+    _set_state(mixer.mixed_state[0], mixed, flow_m3_s=q_dig)
+    _set_state(digester.liquid_phase.properties_in[0], mixed, flow_m3_s=q_dig)
+    digester.liquid_phase.properties_out[0].flow_vol.set_value(q_dig, skip_validation=True)
+    _set_state(settler.mixed_state[0], contents, flow_m3_s=q_dig)
+    _set_state(settler.overflow_state[0], contents, flow_m3_s=q - w)
+    _set_state(settler.underflow_state[0], contents, flow_m3_s=r * q + w)
+    _set_state(splitter.mixed_state[0], contents, flow_m3_s=r * q + w)
+    _set_state(splitter.waste_state[0], contents, flow_m3_s=w)
+    _set_state(splitter.recycle_state[0], contents, flow_m3_s=r * q)
+    _set_state(units[ids.effluent].properties[0], contents, flow_m3_s=q - w)
+    _set_state(units[ids.waste].properties[0], contents, flow_m3_s=w)
+    return {'stated_particulate_splits': stated, 'soluble_split': soluble}
+
+def _retained_from_cstr(pipeline, model, units, values, retention, flow_m3_d, pyo) -> tuple:
+    """RETAINED_START_RULE on a freshly built retained flowsheet: the pipeline's DOF check and scaling, the adm1_cstr
+    answer's values copied by name, the new streams seeded (``seed_retained_from_cstr``, p = 1), ONE warm solve
+    (``STAGED_WARM_OPTIONS``) and the same post-solve diagnostics; ``(ok, message, seed)``."""
+    from watertap.core.solvers import get_solver
+    for step in (pipeline.run_dof_check, pipeline.run_scaling):
+        result = step()
+        if not getattr(result, 'success', False):
+            return (False, f'retained start: {step.__name__} failed: {getattr(result, 'message', '')}', None)
+    copied = _copy_shared_values(values, model)
+    seed = seed_retained_from_cstr(units, retention, flow_m3_d, pyo)
+    saved = _snapshot(model)
+    tried = []
+    for label, options in RETAINED_WARM_OPTION_SETS:
+        _restore(saved)
+        condition = _solve(get_solver(options=dict(options)), model)
+        tried.append(f'{label}: {condition}')
+        if condition == 'optimal':
+            break
+    start = f'retained start at passage 1 ({copied} values from the adm1_cstr answer; {'; '.join(tried)})'
+    if condition != 'optimal':
+        return (False, start, seed)
+    result = pipeline.run_post_solve_diagnostics()
+    return (bool(getattr(result, 'success', False)), f'{start}: {getattr(result, 'message', '')}', seed)
 
 def final_equation_residual(model) -> Dict[str, Any]:
     """Public engineering calculation interface."""
@@ -217,7 +375,7 @@ def _snapshot(model):
 def _restore(saved) -> None:
     for var, value in saved:
         var.set_value(value, skip_validation=True)
-DEFAULT_CONTINUATION = {'lambda0': 0.1, 'steps': [0.2, 0.35, 0.5, 0.65, 0.8, 0.9, 1.0], 'inoculum_kg_cod_m3': 0.01, 'buffer_share': 0.5, 'source': "[CODE] native_digestion.DEFAULT_CONTINUATION: whole-feed dilution continuation onto the methanogenic branch, with a feed inoculum of every trophic group and half the feed's net strong-cation excess kept at the dilute start, both ramped to exactly zero at lambda = 1 (Terminus 2026-09-29: without the buffer the dilute start lands on the acidified root at pH 6.2 and, on the lipid-rich split, never leaves it)"}
+DEFAULT_CONTINUATION = {'lambda0': 0.1, 'steps': [0.2, 0.35, 0.5, 0.65, 0.8, 0.9, 1.0], 'inoculum_kg_cod_m3': 0.01, 'buffer_share': 0.5, 'source': "[CODE] native_digestion.DEFAULT_CONTINUATION: whole-feed dilution continuation onto the methanogenic branch, with a feed inoculum of every trophic group and half the feed's net strong-cation excess kept at the dilute start, both ramped to exactly zero at lambda = 1 (a lipid-rich case, 2026-09-29: without the buffer the dilute start lands on the acidified root at pH 6.2 and, on the lipid-rich split, never leaves it)"}
 
 class NativeDigestionRefusal(ValueError):
     """A request the native digester cannot answer honestly; the message names what would close it."""
@@ -370,7 +528,7 @@ def apply_biochemical_split(t1: Dict[str, Any], split: Dict[str, Any], *, walk_f
 
     WaterTAP's translator maps an ASM2d feed onto mADM1 by fixed rules (non-protein S_F -> monosaccharide, non-protein
     X_S -> 40/60 carbohydrate/lipid): an ASM2d state carries no biochemical class, so a lipid-rich feed arrives as a
-    sugar feed and the biogas CO2 share is overstated (Terminus 2026-09-29: 54.7 % CH4 on a feed whose COD is 41.6 %
+    sugar feed and the biogas CO2 share is overstated (a lipid-rich case, 2026-09-29: 54.7 % CH4 on a feed whose COD is 41.6 %
     lipid). The split moves COD between S_su / X_ch / X_li only: COD is conserved by construction; protein (and so N)
     is untouched; P moves with X_li at its declared content (booked from S_IP, refused if short); carbon: the translator
     ran on its OWN carbon-consistent contents (``t1_fixes``) and the walk counts the split-consistent ones
@@ -432,7 +590,7 @@ def _exact_mappings_on_a_fixed_inlet(translator) -> list[str]:
     with ``eps_smooth`` (1e-4 kg/m3) so a flowsheet can move the inlet through the kink. Here every inlet concentration
     is FIXED, so each mapping is a number: it is evaluated exactly (the smoothing at eps = 0, where smooth_abs is |a|)
     and bound as that number, and no eps term remains in any outlet. At a kink the smoothing was not a rounding: a
-    library feed with no readily biodegradable COD (S_F = 0, Napier 12 TPD, 2026-10-11) gave smooth_min(0, 0) = -eps/2,
+    library feed with no readily biodegradable COD (S_F = 0, a 12 TPD grass case, 2026-10-11) gave smooth_min(0, 0) = -eps/2,
     so S_aa = -5e-5 kg/m3 below its bound, and the same eps/2 terms put S_IC about 3e-7 below its bound on a carbon-free
     feed: IPOPT infeasible. An exactly-zero substrate now maps to zero. Away from a kink the exact value differs from
     the smoothed one by at most eps^2/(4|a - b|). An expression that reads any unfixed variable is left as WaterTAP
@@ -694,7 +852,7 @@ def _feed_hydrolysis(request: Dict[str, Any] | None, engine_template_name: str) 
     """The request's ``hydrolysis_rates_d`` ({q_ch_hyd, q_pr_hyd, q_li_hyd: 1/d, "source"}), validated, or None."""
     if request is None:
         return None
-    if engine_template_name != 'adm1_cstr':
+    if engine_template_name not in KERNEL_TEMPLATES:
         raise NativeDigestionRefusal(f"{engine_template_name} is not the shared kernel: feed hydrolysis rates rebind the kernel's q_ch_hyd / q_pr_hyd / q_li_hyd (adm1_cstr)")
     if not isinstance(request, dict) or not str(request.get('source') or '').strip():
         raise NativeDigestionRefusal('hydrolysis_rates_d names its source')
@@ -713,7 +871,7 @@ def _kinetic_bases(rate_temperature_basis: str | None, free_ammonia_basis: str |
     where neither is named, and the kernel's own set answers."""
     if rate_temperature_basis is None and free_ammonia_basis is None:
         return None
-    if engine_template_name != 'adm1_cstr':
+    if engine_template_name not in KERNEL_TEMPLATES:
         raise NativeDigestionRefusal(f"{engine_template_name} is not the shared kernel: a rate-temperature or free-ammonia basis moves the kernel's constants (adm1_cstr)")
     from puran_mcp_support.schema.madm1_ammonia_acclimation import FreeAmmoniaBasisError, free_ammonia_basis as _fa
     from puran_mcp_support.schema.madm1_rate_temperature import RateTemperatureError, rate_temperature_record
@@ -736,7 +894,7 @@ def _apply_kinetic_bases(rp, bases: Dict[str, Any] | None) -> None:
     if bases['free_ammonia'] is not None:
         rp.apply_free_ammonia_basis(bases['free_ammonia'])
 
-def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[str, Any], volume_liquid_m3: float, volume_vapor_m3: float, evidence: Dict[str, Any], continuation: Dict[str, Any] | None=None, budget_seconds: int=600, adm1_fixes: Dict[str, Any] | None=None, sodium_mol_l: float=0.0, calcium_mol_l: float=0.0, sulfate_mol_l: float=0.0, engine_template_name: str='adm1_uasb', oxidant_inlet: Dict[str, Any] | None=None, headspace_wetted_area_m2: float | None=None, microaeration_bracket: Dict[str, Any] | None=None, warm_start: Dict[str, Any] | None=None, hydrolysis_rates_d: Dict[str, Any] | None=None, rate_temperature_basis: str | None=None, free_ammonia_basis: str | None=None) -> Dict[str, Any]:
+def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[str, Any], volume_liquid_m3: float, volume_vapor_m3: float, evidence: Dict[str, Any], continuation: Dict[str, Any] | None=None, budget_seconds: int=600, adm1_fixes: Dict[str, Any] | None=None, sodium_mol_l: float=0.0, calcium_mol_l: float=0.0, sulfate_mol_l: float=0.0, engine_template_name: str='adm1_uasb', oxidant_inlet: Dict[str, Any] | None=None, headspace_wetted_area_m2: float | None=None, microaeration_bracket: Dict[str, Any] | None=None, warm_start: Dict[str, Any] | None=None, hydrolysis_rates_d: Dict[str, Any] | None=None, rate_temperature_basis: str | None=None, free_ammonia_basis: str | None=None, retention: Dict[str, Any] | None=None, headspace_pressure_pa: float | None=None, cascade_capture: bool=False, cascade_upstream: Dict[str, Any] | None=None) -> Dict[str, Any]:
     """A single-CSTR mADM1 preset (with headspace) at the rated geometry, walked onto the methanogenic branch by
     whole-feed dilution continuation. ``engine_template_name`` is ``adm1_uasb`` (the house Davies block on WaterTAP's
     library kinetics) or ``adm1_cstr`` (the shared biokinetic kernel, Wave 2 item 6); both are one completely mixed
@@ -770,9 +928,36 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
     ``rate_temperature_basis`` / ``free_ammonia_basis`` (adm1_cstr only) name a kernel basis that moves the rate
     constants to ``temperature_k`` or rebinds the acetoclasts' KI_nh3 (`_kinetic_bases`); every built model carries
     them, the feed's own hydrolysis is held (`FEED_HYDROLYSIS_HOLD`), and ``kinetics`` records what answered (the
-    kernel's unmoved set where none is named). A solved temperature off the basis's is refused."""
-    if engine_template_name not in SINGLE_CSTR_TEMPLATES:
-        raise NativeDigestionRefusal(f'{engine_template_name!r} is not a single-CSTR digester preset ({sorted(SINGLE_CSTR_TEMPLATES)})')
+    kernel's unmoved set where none is named). A solved temperature off the basis's is refused.
+
+    ``retention`` ({recycle_ratio, particulate_passage, waste_flow_m3_per_day} PER TRAIN, each bound in ``evidence`` like
+    the volumes) builds ``adm1_cstr_retained``, the low-rate digester's kernel CSTR inside its outlet settler and sludge
+    return (required there, refused on any other preset). The answer's ``liquid`` is then what LEAVES the node (the
+    effluent and the excess sludge together, flow-weighted), ``reactor_liquid`` the contents the devices above acted on,
+    and ``retention`` the two outlets, the shares the walk splits the leaving liquid by, and the REPORTED SRT
+    (``templates.adm1.RETAINED_SRT_RULE``). Cold, it starts from adm1_cstr's answer to the same request
+    (``RETAINED_START_RULE``), that stepping stone started from the preset's default feed where no continuation is
+    stated (``RETAINED_BLEND_START_RULE``); a step-down start is refused on it.
+
+    ``headspace_pressure_pa`` (the digester's roof or cover: site pressure plus its gauge, `COVER_HEADSPACE_RULE`, on
+    every preset) holds every built digester's gas space at it (a retained digester's adm1_cstr stepping stone too);
+    absent, WaterTAP's k_p relation sets it, as before."""
+    call = dict(locals())
+    if engine_template_name not in NATIVE_TEMPLATES:
+        raise NativeDigestionRefusal(f'{engine_template_name!r} is not a native digester preset: a single-CSTR preset or the retained kernel digester ({sorted(NATIVE_TEMPLATES)})')
+    retained = engine_template_name == RETAINED_TEMPLATE
+    if headspace_pressure_pa is not None:
+        lo, hi = COVER_HEADSPACE_PLAUSIBLE_PA
+        if isinstance(headspace_pressure_pa, bool) or not math.isfinite(float(headspace_pressure_pa)) or (not lo <= float(headspace_pressure_pa) <= hi):
+            raise NativeDigestionRefusal(f"headspace_pressure_pa is the roof's or cover's absolute pressure in Pa within {COVER_HEADSPACE_PLAUSIBLE_PA}, not {headspace_pressure_pa!r} (COVER_HEADSPACE_RULE)")
+    if retained != (retention is not None):
+        raise NativeDigestionRefusal(f'{engine_template_name}: ' + ('the low-rate digester rates its stated retention (recycle_ratio, particulate_passage, waste_flow_m3_per_day per train); none was sent' if retained else "a retention is the adm1_cstr_retained preset's only"))
+    if retained:
+        unknown = set(retention) - set(RETENTION_KEYS)
+        if unknown or any((k not in retention for k in RETENTION_KEYS)):
+            raise NativeDigestionRefusal(f'retention states exactly {list(RETENTION_KEYS)}; got {sorted(retention)}')
+        if (continuation or {}).get('step_down') is not None:
+            raise StepDownRefusal("a step-down start is the completely mixed digester's; adm1_cstr_retained starts from adm1_cstr's answer (RETAINED_START_RULE)")
     feed_hydrolysis = _feed_hydrolysis(hydrolysis_rates_d, engine_template_name)
     kinetic_bases = _kinetic_bases(rate_temperature_basis, free_ammonia_basis, temperature_k, engine_template_name, feed_hydrolysis)
     import pyomo.environ as pyo
@@ -798,12 +983,17 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
     if not steps or steps[-1] != 1.0 or (not lam0_ok) or any((b <= a for a, b in zip([lam0, *steps], steps))):
         raise NativeDigestionRefusal('continuation must rise strictly from lambda0 in (0, 1] and end at lambda = 1.0')
     full = {k: max(float(v), 1e-09) for k, v in adm1_feed['conc_kg_m3'].items()}
+    held: Dict[str, float] = {}
+    for name, value in (plan.get('held_conc_kg_m3') or {}).items():
+        if name not in full or isinstance(value, bool) or (not math.isfinite(float(value))) or (float(value) < 0):
+            raise NativeDigestionRefusal(f'continuation held_conc_kg_m3 holds a feed state this digester carries at a finite non-negative value; got {name}={value!r}')
+        held[name] = float(value)
     if step_down is not None:
         unheld = sorted((k for k, v in blend['conc_kg_m3'].items() if k not in full and float(v) > 1e-09))
         if unheld:
             raise StepDownRefusal(f"the solved blend carries {unheld}, which this feed's digester has no state for: the step-down would drop them at its start")
     sfe_named = sorted((k for k in full if (k in SFE_STATES or k in ORGANIC_SULFUR_STATES) and full[k] > 1e-09))
-    if sfe_named and engine_template_name != 'adm1_cstr':
+    if sfe_named and engine_template_name not in KERNEL_TEMPLATES:
         raise NativeDigestionRefusal(f'{engine_template_name} carries no sulfur/iron state; the feed names {sfe_named} (the S/Fe digester is adm1_cstr)')
     if full.get('S_SO4', 0.0) > 1e-09 and float(sulfate_mol_l) > 0:
         raise NativeDigestionRefusal('the feed carries sulfate twice: as the S_SO4 state AND in the anion lump (sulfate_mol_l); an S/Fe feed states it once, as S_SO4')
@@ -865,7 +1055,7 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
         share = inoculum * ramp(lam)
         start = (blend or {}).get('conc_kg_m3') or {}
         srb_share = srb_inoculum * (1.0 - sigma['value'])
-        return {k: max(v * (sigma['value'] if k in ramped else 1.0) * lam + (1.0 - lam) * float(start.get(k, 0.0)) + (share if k in inoculated else 0.0) + (srb_share if k in SRB_BIOMASS else 0.0), 1e-09) for k, v in full.items()}
+        return {k: max(v * (sigma['value'] if k in ramped else 1.0) * lam + (1.0 - lam) * float(start.get(k, 0.0)) + (share if k in inoculated else 0.0) + (srb_share if k in SRB_BIOMASS else 0.0) + lam * held.get(k, 0.0), 1e-09) for k, v in full.items()}
     per_s = float(flow_m3_d) / 86400.0
 
     def lumps_at(lam, buffer):
@@ -886,8 +1076,10 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
             raise NativeDigestionRefusal(f'{name} must be finite, nonnegative and already contained in its strong-ion lump')
     net_excess = max(cations + full['S_K'] / 39.1 + 2 * full['S_Mg'] / 24.3 - anions, 0.0)
     attempts: List[Dict[str, Any]] = []
+    retained_seed: Dict[str, Any] = {}
+    through = 1.0 + float(retention['recycle_ratio']) if retained else 1.0
 
-    def start(buffer_share, *, sulfur_iron_build=None, warm_from=None, lam=None, warm_values=None):
+    def start(buffer_share, *, sulfur_iron_build=None, warm_from=None, lam=None, warm_values=None, retained_from=None):
         """Build the preset at the dilute start with ``buffer_share`` of the net strong-cation excess, and run the
         server's hygiene pipeline on it; (model, builder, units, digester, applied contents) or None.
 
@@ -899,9 +1091,9 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
         lam_at = lam0 if lam is None else float(lam)
         buffer = buffer_share * net_excess
         cat0, an0, na0, ca0, so40 = lumps_at(lam_at, buffer)
-        sfe_build = engine_template_name == 'adm1_cstr' and bool(sigma_steps) if sulfur_iron_build is None else bool(sulfur_iron_build)
+        sfe_build = engine_template_name in KERNEL_TEMPLATES and bool(sigma_steps) if sulfur_iron_build is None else bool(sulfur_iron_build)
         feed0 = scaled(lam_at) if sfe_build else {k: v for k, v in scaled(lam_at).items() if k not in SFE_STATES and k not in ORGANIC_SULFUR_STATES}
-        targets = {'feed_conc_kg_m3': feed0, 'feed_cations_kmol_m3': cat0, **({'sulfur_iron': True} if sfe_build else {}), **({'organic_sulfur': True} if sfe_build and organic_fed else {}), 'feed_anions_kmol_m3': an0, 'digester_volume_liquid_m3': float(volume_liquid_m3), 'digester_volume_vapor_m3': float(volume_vapor_m3), 'feed_temperature_K': float(temperature_k), 'feed_flow_m3_per_day': float(flow_m3_d), **{k: evidence[k] for k in ('sizing_reference', 'seed_bindings', 'sizing_outputs')}}
+        targets = {'feed_conc_kg_m3': feed0, 'feed_cations_kmol_m3': cat0, **({'sulfur_iron': True} if sfe_build else {}), **({'organic_sulfur': True} if sfe_build and organic_fed else {}), 'feed_anions_kmol_m3': an0, 'digester_volume_liquid_m3': float(volume_liquid_m3), 'digester_volume_vapor_m3': float(volume_vapor_m3), 'feed_temperature_K': float(temperature_k), 'feed_flow_m3_per_day': float(flow_m3_d), **({k: retention[k] for k in RETENTION_KEYS} if retained else {}), **{k: evidence[k] for k in ('sizing_reference', 'seed_bindings', 'sizing_outputs')}}
         oxidant_build = sfe_build and oxidant_state is not None
         if oxidant_build:
             targets.update({'oxidant_inlet': dict(oxidant_inlet), WETTED_AREA_FIELD: float(headspace_wetted_area_m2)})
@@ -917,25 +1109,31 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
         model = builder.build()
         units = builder.get_units()
         digester = actions._adm1_methanogenic_digester(builder, units)
+        if headspace_pressure_pa is not None:
+            hold_cover_headspace(digester, float(headspace_pressure_pa))
         applied = _apply_adm1_fixes(digester.config.reaction_package, adm1_fixes)
         if feed_hydrolysis is not None:
             digester.config.reaction_package.apply_parameter_values(feed_hydrolysis['rates_d'])
         _apply_kinetic_bases(digester.config.reaction_package, kinetic_bases)
-        if sfe_build and warm_values is None and hasattr(digester.config.reaction_package, 'iron_mineral_parameter'):
+        if sfe_build and warm_values is None and (retained_from is None) and hasattr(digester.config.reaction_package, 'iron_mineral_parameter'):
             held = digester.config.reaction_package.iron_mineral_parameter
             held[STRUVITE_RATE_PARAMETER].set_value(0.0)
             for seed in HELD_SEED_MINERALS:
                 held[seed].set_value(HELD_SEED_KG_M3)
         if oxidant_build:
             digester.vapor_inlet_state[0].flow_vol.fix(0.0)
-        digester.liquid_phase.reactions[0].sodium_molar_flow.set_value(na0)
+        digester.liquid_phase.reactions[0].sodium_molar_flow.set_value(na0 * through)
         for name, molar_flow in (('calcium', ca0), ('sulfate', so40)):
-            getattr(digester.liquid_phase.reactions[0], name + '_molar_flow').set_value(molar_flow)
+            getattr(digester.liquid_phase.reactions[0], name + '_molar_flow').set_value(molar_flow * through)
         started = time.monotonic()
         options = session.config.runtime_metadata.get('solver_options') or {}
         pipeline = HygienePipeline(model, PipelineConfig(solver='ipopt', solver_options=options, max_wall_time_s=int(budget_seconds), allow_near_feasible_asm2d=False), units=units, session=session)
         warm_map = None
-        if warm_values is not None:
+        if retained_from is not None:
+            ok, message, seed = _retained_from_cstr(pipeline, model, units, retained_from, retention, flow_m3_d, pyo)
+            retained_seed.update(seed or {})
+            stage = 'retained_from_adm1_cstr_answer'
+        elif warm_values is not None:
             mapped, warm_map = map_warm_values(model, warm_values, sfe_family(digester.config.reaction_package))
             ok, message = _warm_from_values(pipeline, model, mapped)
             stage = 'warm_start_from_previous_answer'
@@ -949,7 +1147,7 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
         attempts.append({'lambda': lam_at, 'stage': stage, 'buffer_share': buffer_share, 'success': ok, 'message': message, 'sulfur_iron_build': sfe_build, 'seconds': round(time.monotonic() - started, 2), 'session_id': session_id, **({'warm_state_map': warm_map} if warm_map is not None else {})})
         return (model, builder, units, digester, applied, session_id, buffer) if ok else None
     shares = tuple(dict.fromkeys((float(plan.get('buffer_share') or 0.0), WALK_BUFFER_FALLBACK_FRACTION * float(plan.get('buffer_share') or 0.0), 0.0)))
-    sfe_feed = bool(sigma_steps) and engine_template_name == 'adm1_cstr'
+    sfe_feed = bool(sigma_steps) and engine_template_name in KERNEL_TEMPLATES
     model = builder = units = digester = applied_adm1 = session_id = buffer = feed_block = None
     path: List[Dict[str, Any]] = []
     mineral_path: List[Dict[str, Any]] = []
@@ -969,8 +1167,8 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
 
     def reseed_invaders(lam):
         """A trophic group at zero satisfies its own balance whatever its substrate (X_j = 0 is always a root), so a
-        solve can stop on a washout root that is UNSTABLE -- the group would invade from any inoculum (Terminus
-        2026-09-29: X_fa = 0 beside 1.4 kg COD/m3 of LCFA at lambda 0.1, where its net growth rate is ~7x the
+        solve can stop on a washout root that is UNSTABLE -- the group would invade from any inoculum (a lipid-rich
+        case, 2026-09-29: X_fa = 0 beside 1.4 kg COD/m3 of LCFA at lambda 0.1, where its net growth rate is ~7x the
         dilution rate). A warm re-solve from a re-seeded point falls straight back onto that root, so the trivial root
         is EXCLUDED instead: each washed-out group gets a lower bound EXCLUSION_FLOOR_KG_M3 and the square system is
         solved; a nontrivial root exists iff that solve is optimal. The bound is then released and the state re-solved
@@ -1007,7 +1205,7 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
     def exclude_sour_root(lam):
         """The acidified root (acetate accumulated until the pH inhibits the acetoclastic methanogens that would remove
         it) is self-sustaining, and a solve from the template's seed can stop on it even where a methanogenic root
-        exists (Terminus 2026-09-29: pH 6.23 with 0.9 kg COD/m3 acetate at lambda 0.1, where a pH 6.60 / 0.05 kg COD/m3
+        exists (a lipid-rich case, 2026-09-29: pH 6.23 with 0.9 kg COD/m3 acetate at lambda 0.1, where a pH 6.60 / 0.05 kg COD/m3
         root exists). Same device as the washout exclusion: an upper bound SOUR_EXCLUSION_ACETATE_KG_COD_M3 on acetate
         excludes the sour root, the square system is solved, the bound is released and the state re-solved unbounded.
         No root under the bound is reported as a local result, and the sour state is then what the adapter refuses."""
@@ -1136,9 +1334,9 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
         cat, an, na, ca, so4 = lumps_at(lam, buffer)
         feed_block.cations.fix(cat)
         feed_block.anions.fix(an)
-        digester.liquid_phase.reactions[0].sodium_molar_flow.set_value(na)
+        digester.liquid_phase.reactions[0].sodium_molar_flow.set_value(na * through)
         for name, molar_flow in (('calcium', ca), ('sulfate', so4)):
-            getattr(digester.liquid_phase.reactions[0], name + '_molar_flow').set_value(molar_flow)
+            getattr(digester.liquid_phase.reactions[0], name + '_molar_flow').set_value(molar_flow * through)
         t0 = time.monotonic()
         condition = _solve(warm, model)
         attempts.append({'lambda': lam, 'stage': 'continuation', 'termination': condition, 'seconds': round(time.monotonic() - t0, 2)})
@@ -1249,7 +1447,7 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
                 if halvings > MINERAL_WALK_MAX_HALVINGS:
                     raise NativeDigestionRefusal(f'{', '.join(names)} could not be walked past {last:g} toward {target:g} (IPOPT {condition} at {trial:g} after {MINERAL_WALK_MAX_HALVINGS} halvings) on the methanogenic branch of the full feed')
                 trial = (last * trial) ** 0.5 if last > 0 else 0.5 * trial
-    structure = warm_structure(engine_template_name=engine_template_name, feed_components=full, sulfur_iron=sfe_feed, organic_sulfur=bool(sfe_feed and organic_fed), microaeration=oxidant_state is not None, volume_liquid_m3=volume_liquid_m3, volume_vapor_m3=volume_vapor_m3, headspace_wetted_area_m2=headspace_wetted_area_m2 if oxidant_state is not None else None)
+    structure = warm_structure(engine_template_name=engine_template_name, feed_components=full, sulfur_iron=sfe_feed, organic_sulfur=bool(sfe_feed and organic_fed), microaeration=oxidant_state is not None, volume_liquid_m3=volume_liquid_m3, volume_vapor_m3=volume_vapor_m3, headspace_wetted_area_m2=headspace_wetted_area_m2 if oxidant_state is not None else None, retention=retention if retained else None)
 
     def warm_path():
         """The WARM START (`WARM_START_RULING_ID`): the preset built at the full feed (sulfur and iron in force, the
@@ -1260,7 +1458,12 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
         if why is not None:
             return why
         sigma['value'] = 1.0
-        built_warm = start(0.0, warm_values=warm_start['values'], lam=1.0)
+        try:
+            built_warm = start(0.0, warm_values=warm_start['values'], lam=1.0)
+        except WarmStateMapRefusal as exc:
+            if not warm_start.get('prior_walk'):
+                raise
+            return f"the prior walk's warm state does not map onto the built model: {exc}"
         if built_warm is None:
             return f'the warm solve was refused: {attempts[-1].get('message')}'
         bind(built_warm)
@@ -1269,9 +1472,9 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
         if washed_now:
             return f'the warm solve landed with {washed_now} washed out'
         landed = classify_digester_basin(digester)
-        if not landed.get('is_healthy', False):
+        if not warm_landing_accepted(landed, warm_start):
             return f'the warm solve landed on a {landed.get('classification')} basin'
-        path.append({**branch(1.0), 'route': "warm start from this node's previous answer in this walk"})
+        path.append({**branch(1.0), 'route': "warm start from a prior walk's recorded answer of this node" if warm_start.get('prior_walk') else "warm start from this node's previous answer in this walk"})
         return None
 
     def step_down_path():
@@ -1299,6 +1502,242 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
                 walk_to(lam)
             except NativeDigestionRefusal as exc:
                 raise StepDownRefusal(f'the step-down from the solved blend stopped at lambda={path[-1]['lambda']:g} (co-feed share {1.0 - path[-1]['lambda']:g} left) on the way to {lam:g}: {exc}') from exc
+    retained_start: Dict[str, Any] = {}
+
+    def retained_cold_path():
+        """RETAINED_START_RULE: adm1_cstr answers this request (its own staged path), the retained flowsheet is seeded
+        from that answer at passage 1, and the passage is walked to the stated one; (route, sulfur_path)."""
+        nonlocal path
+        t0 = time.monotonic()
+        stepping = {**evidence, 'seed_bindings': {k: v for k, v in (evidence.get('seed_bindings') or {}).items() if k not in RETENTION_KEYS}}
+        ask = {**call, 'engine_template_name': 'adm1_cstr', 'retention': None, 'warm_start': None, 'evidence': stepping}
+        if continuation is not None:
+            cstr = solve_digester(**ask)
+            retained_start['stepping_stone_start'] = 'the stated continuation'
+        else:
+            try:
+                cstr = solve_digester(**{**ask, 'continuation': retained_blend_continuation()})
+                retained_start['stepping_stone_start'] = RETAINED_BLEND_START_RULE
+            except DiluteStartRefusal as exc:
+                retained_start['blend_start_refused'] = str(exc)[:800]
+                cstr = solve_digester(**ask)
+                retained_start['stepping_stone_start'] = 'the dilute plan (the blend start refused)'
+            except NativeDigestionRefusal as lost:
+                hold = retained_phosphate_hold()
+                try:
+                    cstr = solve_digester(**{**ask, 'continuation': retained_blend_continuation(held=hold)})
+                except NativeDigestionRefusal as again:
+                    raise NativeDigestionRefusal(f"{lost} [RETAINED_PHOSPHATE_HOLD_RULE: asked again with the default feed's phosphate held ({hold}), the stepping stone also refused: {again}]") from again
+                held.clear()
+                held.update(hold)
+                retained_start.update({'stepping_stone_start': RETAINED_PHOSPHATE_HOLD_RULE, 'phosphate_hold': {'rule': RETAINED_PHOSPHATE_HOLD_RULE, 'held_conc_kg_m3': dict(hold), 'after': str(lost)[:800]}})
+        retained_start.update({'rule': RETAINED_START_RULE, 'adm1_cstr_pH': cstr['pH'], 'adm1_cstr_basin': (cstr.get('basin') or {}).get('classification'), 'adm1_cstr_seconds': round(time.monotonic() - t0, 2), 'adm1_cstr_route': cstr['continuation']['sulfur_iron']['route']})
+        sigma['value'] = 1.0
+        built = start(0.0, lam=1.0, retained_from=cstr['warm_state']['values'])
+        if built is None:
+            raise NativeDigestionRefusal(f"adm1_cstr_retained did not solve at passage 1 from adm1_cstr's answer (the same solution): {attempts[-1].get('message')}")
+        bind(built)
+        reseed_invaders(1.0)
+        exclude_sour_root(1.0)
+        path = [{**branch(1.0), 'route': 'retained flowsheet at passage 1 from the adm1_cstr answer', 'passage': 1.0}]
+        walk_passage()
+        if held:
+            withdraw_held()
+        return ('retained_from_adm1_cstr', [])
+
+    def withdraw_held():
+        """RETAINED_PHOSPHATE_HOLD_RULE: the held feed states walked out of the retained flowsheet's feed at its stated
+        passage through RETAINED_HOLD_WITHDRAWAL_SHARES, each a warm solve on the passage walk's option sets with the
+        washout device; a failed step is undone and halved from the last converged share. The last step sets the feed
+        exactly as the request states it (no state held)."""
+        state = units[_retained_ids().feed].properties[0]
+        full_hold = dict(held)
+        record = retained_start.setdefault('phosphate_hold', {'rule': RETAINED_PHOSPHATE_HOLD_RULE})
+        record['withdrawal'] = []
+
+        def put_feed(share):
+            held.clear()
+            held.update({k: v * share for k, v in full_hold.items() if share > 0})
+            feed_now = scaled(1.0)
+            for name in full_hold:
+                state.conc_mass_comp[name].fix(feed_now[name])
+        last = 1.0
+        for target in RETAINED_HOLD_WITHDRAWAL_SHARES:
+            trial, halvings = (target, 0)
+            while last != target:
+                saved = _snapshot(model)
+                condition = 'not_run'
+                for label, options in RETAINED_WARM_OPTION_SETS:
+                    _restore(saved)
+                    put_feed(trial)
+                    t0 = time.monotonic()
+                    condition = _solve(get_solver(options=dict(options)), model)
+                    attempts.append({'lambda': 1.0, 'stage': 'retained_phosphate_withdrawal', 'held_share': trial, 'options': label, 'termination': condition, 'seconds': round(time.monotonic() - t0, 2)})
+                    if condition == 'optimal':
+                        break
+                if condition == 'optimal':
+                    reseed_invaders(1.0)
+                    path.append({**branch(1.0), 'passage': float(retention['particulate_passage']), 'held_share': trial})
+                    record['withdrawal'].append({'held_share': trial, 'pH': path[-1]['pH']})
+                    last, trial = (trial, target)
+                    continue
+                _restore(saved)
+                put_feed(last)
+                halvings += 1
+                if halvings > RETAINED_PASSAGE_MAX_HALVINGS:
+                    raise NativeDigestionRefusal(f"RETAINED_PHOSPHATE_HOLD_RULE: the phosphate held on the low-rate digester's feed ({full_hold} kg/m3) could not be withdrawn past {last:g} of it toward {target:g} (IPOPT {condition} after {RETAINED_PASSAGE_MAX_HALVINGS} halvings) at the stated passage: the digester does not hold its branch at the request's own phosphorus; {limiting_phrase(path[-1].get('uptake_inhibition'))}")
+                trial = last + 0.5 * (trial - last)
+        held.clear()
+
+    def walk_passage():
+        """The settler's particulate overflow splits from the solvent's (p = 1) down to the stated ones: quarter-decade
+        steps in p (``RETAINED_PASSAGE_STEPS_PER_DECADE``), each a warm solve with the exclusion devices; a failed step is
+        undone and bisected in log p from the last converged one. The last step sets exactly the template's fixed
+        values."""
+        split = units[_retained_ids().settler].split_fraction
+        soluble, stated = (retained_seed['soluble_split'], retained_seed['stated_particulate_splits'])
+        passage = float(retention['particulate_passage'])
+        if passage >= 1.0:
+            return
+        quarters = max(1, math.ceil(RETAINED_PASSAGE_STEPS_PER_DECADE * math.log10(1.0 / passage)))
+        schedule = [passage ** (i / quarters) for i in range(1, quarters)] + [passage]
+
+        def put_split(p):
+            for j, value in stated.items():
+                split[0, 'overflow', j].set_value(value if p == passage else soluble * p)
+
+        def seed_acidified(s_ac, x_ac_share):
+            for v in model.component_data_objects(pyo.Var, descend_into=True):
+                if v.fixed or v.value is None or v.parent_component().local_name != 'conc_mass_comp':
+                    continue
+                key = v.index()[-1] if isinstance(v.index(), tuple) else v.index()
+                if key == 'S_ac':
+                    v.set_value(max(v.value, s_ac), skip_validation=True)
+                elif key == 'X_ac':
+                    v.set_value(v.value * x_ac_share, skip_validation=True)
+
+        def cross_branch(held_to, lost_at, condition):
+            """RETAINED_BRANCH_CROSSING_RULE: the loss recorded, then the root at ``lost_at`` landed from an acidified
+            seed (RETAINED_CROSSING_SEEDS x RETAINED_CROSSING_OPTION_SETS, each from the last healthy state); True
+            where one landed (the model at it), else the last healthy state put back and False."""
+            last_healthy = path[-1]
+            lost = retained_start['branch_lost'] = {'rule': RETAINED_BRANCH_CROSSING_RULE, 'held_to_passage': held_to, 'lost_at_passage': lost_at, 'termination': condition, 'last_healthy_pH': last_healthy.get('pH'), 'last_healthy_vfa_kg_cod_m3': last_healthy.get('vfa_kg_cod_m3'), 'limiting': limiting_phrase(last_healthy.get('uptake_inhibition'))}
+            saved = _snapshot(model)
+            for s_ac, x_ac_share in RETAINED_CROSSING_SEEDS:
+                for label, options in RETAINED_CROSSING_OPTION_SETS:
+                    _restore(saved)
+                    put_split(lost_at)
+                    seed_acidified(s_ac, x_ac_share)
+                    t0 = time.monotonic()
+                    landed = _solve(get_solver(options=dict(options)), model)
+                    attempts.append({'lambda': 1.0, 'stage': 'retained_branch_crossing', 'passage': lost_at, 'seed_s_ac_kg_cod_m3': s_ac, 'seed_x_ac_share': x_ac_share, 'options': label, 'termination': landed, 'seconds': round(time.monotonic() - t0, 2)})
+                    if landed == 'optimal':
+                        reseed_invaders(1.0)
+                        path.append({**branch(1.0), 'passage': lost_at, 'crossed': True})
+                        lost['landed'] = {'basin': (classify_digester_basin(digester) or {}).get('classification'), 'pH': path[-1]['pH'], 'vfa_kg_cod_m3': path[-1]['vfa_kg_cod_m3'], 'seed_s_ac_kg_cod_m3': s_ac, 'seed_x_ac_share': x_ac_share}
+                        return True
+            _restore(saved)
+            put_split(held_to)
+            lost['landed'] = None
+            return False
+
+        def detour(held_to, lost_at, condition):
+            """RETAINED_INHIBITION_DETOUR_RULE: around the fold by the acetoclasts' inhibition constants (raise at
+            ``held_to``, walk the passage, restore at the stated passage); True with the model at the stated passage on
+            the stated constants, else the last healthy state and the stated constants put back and False."""
+            kernel = getattr(digester.config.reaction_package, 'kernel_parameter', None)
+            record = retained_start['inhibition_detour'] = {'rule': RETAINED_INHIBITION_DETOUR_RULE, 'held_to_passage': held_to, 'lost_at_passage': lost_at, 'termination': condition, 'parameters': list(RETAINED_DETOUR_PARAMETERS), 'relax_factor': RETAINED_DETOUR_RELAX_FACTOR, 'landed': None}
+            if kernel is None or any((name not in kernel for name in RETAINED_DETOUR_PARAMETERS)):
+                record['failed'] = {'leg': 'relax', 'held': 1.0, 'toward': RETAINED_DETOUR_RELAX_FACTOR, 'at': 1.0, 'termination': 'the reaction package carries no kernel inhibition constants'}
+                return False
+            stated_k = {name: pyo.value(kernel[name]) for name in RETAINED_DETOUR_PARAMETERS}
+            saved = _snapshot(model)
+            state = {'passage': held_to, 'factor': 1.0}
+
+            def put(point):
+                put_split(point['passage'])
+                for name, value in stated_k.items():
+                    kernel[name].set_value(value * point['factor'])
+
+            def leg(name, key, targets):
+                for goal in targets:
+                    trial_value, halved = (goal, 0)
+                    while state[key] != goal:
+                        point = {**state, key: trial_value}
+                        snap = _snapshot(model)
+                        cond = 'not_run'
+                        for label, options in RETAINED_WARM_OPTION_SETS:
+                            _restore(snap)
+                            put(point)
+                            t0 = time.monotonic()
+                            cond = _solve(get_solver(options=dict(options)), model)
+                            attempts.append({'lambda': 1.0, 'stage': 'retained_inhibition_detour', 'leg': name, 'passage': point['passage'], 'factor': point['factor'], 'options': label, 'termination': cond, 'seconds': round(time.monotonic() - t0, 2)})
+                            if cond == 'optimal':
+                                break
+                        if cond == 'optimal':
+                            reseed_invaders(1.0)
+                            state[key], trial_value = (trial_value, goal)
+                            continue
+                        _restore(snap)
+                        put(state)
+                        halved += 1
+                        if halved > RETAINED_PASSAGE_MAX_HALVINGS:
+                            record['failed'] = {'leg': name, 'held': state[key], 'toward': goal, 'at': trial_value, 'termination': cond}
+                            return False
+                        trial_value = (state[key] * trial_value) ** 0.5
+                return True
+            steps = max(1, math.ceil(RETAINED_DETOUR_STEPS_PER_DECADE * math.log10(RETAINED_DETOUR_RELAX_FACTOR)))
+            raised = [RETAINED_DETOUR_RELAX_FACTOR ** (i / steps) for i in range(1, steps)] + [RETAINED_DETOUR_RELAX_FACTOR]
+            lowered = [RETAINED_DETOUR_RELAX_FACTOR ** (i / steps) for i in range(steps - 1, 0, -1)] + [1.0]
+            if leg('relax', 'factor', raised) and leg('passage', 'passage', [p for p in schedule if p < held_to]) and leg('restore', 'factor', lowered):
+                path.append({**branch(1.0), 'passage': passage, 'detour': True})
+                record['landed'] = {'basin': (classify_digester_basin(digester) or {}).get('classification'), 'pH': path[-1]['pH'], 'vfa_kg_cod_m3': path[-1]['vfa_kg_cod_m3']}
+                return True
+            _restore(saved)
+            put({'passage': held_to, 'factor': 1.0})
+            return False
+        last, crossed = (1.0, False)
+        for target in schedule:
+            trial, halvings = (target, 0)
+            while last != target:
+                saved = _snapshot(model)
+                for label, options in RETAINED_WARM_OPTION_SETS:
+                    _restore(saved)
+                    put_split(trial)
+                    t0 = time.monotonic()
+                    condition = _solve(get_solver(options=dict(options)), model)
+                    attempts.append({'lambda': 1.0, 'stage': 'retained_passage_continuation', 'passage': trial, 'options': label, 'termination': condition, 'seconds': round(time.monotonic() - t0, 2)})
+                    if condition == 'optimal':
+                        break
+                if condition == 'optimal':
+                    reseed_invaders(1.0)
+                    if not crossed or trial == passage:
+                        exclude_sour_root(1.0)
+                    path.append({**branch(1.0), 'passage': trial})
+                    last, trial = (trial, target)
+                    continue
+                _restore(saved)
+                put_split(last)
+                halvings += 1
+                if halvings > RETAINED_PASSAGE_MAX_HALVINGS:
+                    if not crossed and detour(last, trial, condition):
+                        exclude_sour_root(1.0)
+                        last = passage
+                        break
+                    if not crossed and cross_branch(last, trial, condition):
+                        crossed = True
+                        if trial == passage:
+                            exclude_sour_root(1.0)
+                        last, trial, halvings = (trial, target, 0)
+                        continue
+                    lost = retained_start.get('branch_lost') or {}
+                    around = (retained_start.get('inhibition_detour') or {}).get('failed')
+                    raise NativeDigestionRefusal(f'the particulate passage could not be walked past {last:g} toward {target:g} (IPOPT {condition} at {trial:g} after {RETAINED_PASSAGE_MAX_HALVINGS} halvings) on the {('crossed' if crossed else 'methanogenic')} branch; last converged state pH {path[-1]['pH']:.3f}, VFA {path[-1]['vfa_kg_cod_m3']}; {limiting_phrase(path[-1].get('uptake_inhibition'))}' + ('' if crossed or not around else f' [RETAINED_INHIBITION_DETOUR_RULE: {', '.join(RETAINED_DETOUR_PARAMETERS)} x{RETAINED_DETOUR_RELAX_FACTOR:g}, the {around['leg']} leg held {around['held']:g} and failed toward {around['toward']:g} at {around['at']:g} (IPOPT {around['termination']})]') + ('' if crossed or not lost else f' [RETAINED_BRANCH_CROSSING_RULE: no root landed at {lost.get('lost_at_passage'):g} from the acidified seeds {list(RETAINED_CROSSING_SEEDS)}]'))
+                trial = (last * trial) ** 0.5
+            if last == passage:
+                break
+        if any((pyo.value(split[0, 'overflow', j]) != value for j, value in stated.items())):
+            raise NativeDigestionRefusal("the passage walk ended off the template's fixed particulate splits")
     native_start = {'ruling': WARM_START_RULING_ID, 'path': 'cold', 'fallback': None, 'warm_start_source': None if warm_start is None else warm_start.get('source')}
     t_base = time.monotonic()
     if step_down is not None:
@@ -1308,8 +1747,11 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
         route, sulfur_path = ('step_down', [])
     elif warm_start is None:
         native_start['fallback'] = 'no previous answer of this node in this walk'
-        route, sulfur_path = cold_path()
+        route, sulfur_path = retained_cold_path() if retained else cold_path()
     else:
+        if warm_start.get('prior_walk'):
+            native_start['prior_walk'] = dict(warm_start['prior_walk'])
+            native_start['geometry_moved'] = warm_geometry_moved(warm_start, structure)
         first_attempt = len(attempts)
         why_not = warm_path()
         native_start['warm_attempts'] = [dict(a) for a in attempts[first_attempt:]]
@@ -1321,14 +1763,17 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
         else:
             native_start['fallback'] = why_not
             sigma['value'] = 0.0 if sigma_steps else 1.0
-            route, sulfur_path = cold_path()
+            route, sulfur_path = retained_cold_path() if retained else cold_path()
     native_start['base_seconds'] = round(time.monotonic() - t_base, 2)
     warm_state = {'structure': structure, 'values': _unfixed_values(model)}
     microaeration = None
     if oxidant_state is not None:
-        microaeration = _walk_oxidant_dose(digester, model, warm, oxidant_state, dose_steps, attempts, pyo, after_step=lambda: (reseed_invaders(1.0), exclude_sour_root(1.0)), branch=lambda: branch(1.0))
+        microaeration = _walk_oxidant_dose(digester, model, warm, oxidant_state, dose_steps, attempts, pyo, after_step=lambda: (reseed_invaders(1.0), exclude_sour_root(1.0)), branch=lambda: branch(1.0), capture=cascade_capture)
+        move_feed = _feed_mover(feed_block, pyo) if cascade_upstream is not None else None
+        if cascade_upstream is not None:
+            _propagated_zero_dose(digester, model, warm, attempts, pyo, microaeration, move_feed, cascade_upstream['zero_dose_liquid'], float(oxidant_state['flow_vol_m3_s']), capture=cascade_capture)
         if microaeration_bracket is not None:
-            microaeration['bracket'] = _microaeration_bracket(digester, model, warm, attempts, pyo, microaeration, srt_d=float(volume_liquid_m3) / float(flow_m3_d), area_band=_bracket_area_band(microaeration_bracket, headspace_wetted_area_m2))
+            microaeration['bracket'] = _microaeration_bracket(digester, model, warm, attempts, pyo, microaeration, srt_d=float(volume_liquid_m3) / float(flow_m3_d), area_band=_bracket_area_band(microaeration_bracket, headspace_wetted_area_m2), capture=cascade_capture, upstream=None if cascade_upstream is None else cascade_upstream['bracket_points'], move_feed=move_feed)
     report = _digester_report(digester, pyo)
     if microaeration is not None:
         report['microaeration'] = microaeration
@@ -1348,7 +1793,58 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
     if feed_hydrolysis is not None:
         report['kinetics']['feed_hydrolysis'] = {**feed_hydrolysis, 'solved_rates_d': {k: float(pyo.value(rp.kernel_parameter[k])) for k in feed_hydrolysis['rates_d']}}
     report.update({'basin': basin, 'continuation': {'plan': plan, 'path': path, 'sulfur_iron': {'ramped_states': ramped, 'steps': sigma_steps, 'path': sulfur_path, 'route': route}, 'minerals': {'held_seeds': list(HELD_SEED_MINERALS), 'path': mineral_path}}, 'attempts': attempts, 'washed_out_groups': washed, 'session_id': session_id, 'adm1_contents_applied': applied_adm1, 'hydraulic_retention_time_d': float(volume_liquid_m3) / float(flow_m3_d), 'native_start': native_start, 'warm_state': warm_state})
+    if headspace_pressure_pa is not None:
+        report['cover_headspace'] = {'rule': COVER_HEADSPACE_RULE, 'pressure_pa': float(headspace_pressure_pa), 'solved_pressure_pa': float(pyo.value(digester.vapor_phase[0].pressure))}
+    if retained:
+        report['reactor_liquid'] = report['liquid']
+        report['retention'] = _retention_report(builder, units, report, retention, flow_m3_d, volume_liquid_m3, pyo)
+        report['retention']['start'] = dict(retained_start) or {'path': native_start['path']}
+        report['liquid'] = report['retention']['leaving']
     return report
+RETENTION_SHARE_REL = 1e-06
+RETENTION_SHARE_RULE = "[CODE] native_digestion.RETENTION_SHARE_RULE: the settler splits every particulate alike, so the particulate mass the effluent carries off the common share (each particulate's |effluent kg/d - share x leaving kg/d|, summed) may be round-off of the particulate mass leaving only (RETENTION_SHARE_REL of it); a trace particulate's own share solves only to the solver's absolute tolerance and is weighed by its mass, never tested alone"
+
+def _particulate_share_gate(effluent_kg_d: Dict[str, float], leaving_kg_d: Dict[str, float]) -> List[float]:
+    """`RETENTION_SHARE_RULE` on one retained answer: the effluent's share of each particulate leaving (``{X_j: kg/d}``
+    for the overflow and for the overflow and excess sludge together), sorted; refused by name, with the particulates
+    off the common share and their masses, when the misplaced mass is more than round-off of the mass leaving."""
+    particulate = {j: effluent_kg_d[j] / m for j, m in leaving_kg_d.items() if j.startswith('X_') and m > 1e-12}
+    shares = sorted(particulate.values())
+    if not shares:
+        return shares
+    total = sum((leaving_kg_d[j] for j in particulate))
+    common = sum((effluent_kg_d[j] for j in particulate)) / total
+    misplaced = sum((abs(effluent_kg_d[j] - common * leaving_kg_d[j]) for j in particulate))
+    if misplaced > RETENTION_SHARE_REL * total:
+        off = sorted(((j, s) for j, s in particulate.items() if abs(s - common) > RETENTION_SHARE_REL * common), key=lambda js: -abs(js[1] - common) * leaving_kg_d[js[0]])
+        named = ', '.join((f'{j} {s:.9g} of {leaving_kg_d[j]:.6g} kg/d' for j, s in off[:6]))
+        raise NativeDigestionRefusal(f"the effluent's particulate shares differ across the particulates ({shares[0]:.9g} .. {shares[-1]:.9g}; common {common:.9g}): {misplaced:.6g} kg/d of the {total:.6g} kg/d leaving is off the settler's split (above {RETENTION_SHARE_REL:g} of it; {named}); the settler splits every particulate alike ({RETENTION_SHARE_RULE})")
+    return shares
+
+def _retention_report(builder, units, report, retention, flow_m3_d, volume_liquid_m3, pyo) -> Dict[str, Any]:
+    """adm1_cstr_retained's two liquid outlets (the settler's overflow, the excess sludge), the liquid that leaves the
+    node (both together, flow-weighted: ``leaving``, on the reactor report's own fields), the shares the walk splits it by
+    (the effluent's share of the leaving water and solubles, and of each particulate), the stated retention and the
+    REPORTED SRT (``templates.adm1.retained_srt_report``)."""
+    from watertap_engine_mcp.templates.adm1 import RETAINED_SRT_RULE, RetainedCSTRTemplateUnits, retained_srt_report
+    ids = RetainedCSTRTemplateUnits()
+    settler, splitter = (units.get(ids.settler), units.get(ids.sludge))
+    if settler is None or splitter is None:
+        raise NativeDigestionRefusal(f'adm1_cstr_retained built no {ids.settler} / {ids.sludge}; the retention it states (a recycle and a waste) was not built')
+
+    def port_state(port):
+        conc = {j: float(pyo.value(port.conc_mass_comp[0, j])) for j in report['reactor_liquid']['conc_kg_m3']}
+        return {'flow_m3_d': float(pyo.value(port.flow_vol[0])) * 86400.0, 'temperature_k': float(pyo.value(port.temperature[0])), 'conc_kg_m3': conc, 'cations_kmol_m3': float(pyo.value(port.cations[0])), 'anions_kmol_m3': float(pyo.value(port.anions[0]))}
+    effluent, waste = (port_state(settler.overflow), port_state(splitter.waste))
+    recycled = float(pyo.value(splitter.recycle.flow_vol[0])) * 86400.0
+    q_out = effluent['flow_m3_d'] + waste['flow_m3_d']
+    leaving = {**report['reactor_liquid'], 'flow_m3_d': q_out, 'conc_kg_m3': {j: (effluent['flow_m3_d'] * effluent['conc_kg_m3'][j] + waste['flow_m3_d'] * waste['conc_kg_m3'][j]) / q_out for j in effluent['conc_kg_m3']}}
+    for lump in ('cations_kmol_m3', 'anions_kmol_m3'):
+        leaving[lump] = (effluent['flow_m3_d'] * effluent[lump] + waste['flow_m3_d'] * waste[lump]) / q_out
+    volume_share = effluent['flow_m3_d'] / q_out
+    shares = _particulate_share_gate({j: effluent['flow_m3_d'] * c for j, c in effluent['conc_kg_m3'].items()}, {j: q_out * c for j, c in leaving['conc_kg_m3'].items()})
+    srt = retained_srt_report(volume_liquid_m3=float(volume_liquid_m3), reactor_kg_m3=report['reactor_liquid']['conc_kg_m3'], effluent_flow_m3_d=effluent['flow_m3_d'], effluent_kg_m3=effluent['conc_kg_m3'], waste_flow_m3_d=waste['flow_m3_d'], waste_kg_m3=waste['conc_kg_m3'])
+    return {'rule': RETAINED_SRT_RULE, 'stated': {k: float(retention[k]) for k in RETENTION_KEYS}, 'feed_flow_m3_d': float(flow_m3_d), 'recycle_flow_m3_d': recycled, 'effluent': effluent, 'waste': waste, 'leaving': leaving, 'effluent_volume_share': volume_share, 'effluent_particulate_share': shares[len(shares) // 2] if shares else volume_share, 'srt': srt}
 
 def _oxidant_view(digester, pyo) -> Dict[str, Any]:
     """What a micro-aeration reader compares between the zero-dose reference and the dosed answer (one solved state)."""
@@ -1357,7 +1853,7 @@ def _oxidant_view(digester, pyo) -> Dict[str, Any]:
     day_flow = vap['flow_m3_d']
     return {'pH': rep['pH'], 'biogas_flow_m3_d': day_flow, 'biogas_pressure_pa': vap['pressure_pa'], 'biogas_h2s_ppmv_dry': sulfur['biogas_h2s_ppmv_dry'], 'biogas_kg_d': {k: float(v) * day_flow for k, v in vap['conc_kg_m3'].items()}, 'partial_pressures_pa': dict(vap['partial_pressures_pa']), 'free_h2s_kg_S_m3': sulfur['free_h2s_kg_S_m3'], 'liquor_sulfur_kg_m3': {k: sulfur['liquor_kg_m3'][k] for k in ('S_SO4', 'S_IS', 'S_S0')}, 'sulfur_closure_relative_residual': sulfur['closure']['sulfur_kg_s']['relative_residual']}
 
-def _walk_oxidant_dose(digester, model, warm, oxidant_state, dose_steps, attempts, pyo, *, after_step, branch):
+def _walk_oxidant_dose(digester, model, warm, oxidant_state, dose_steps, attempts, pyo, *, after_step, branch, capture=False):
     """Step the stated oxidant dose in from zero on the solved digester (module constants) and return the answer's
     ``microaeration`` block: the unit's own report, the stated oxidant, the solved ZERO-DOSE reference and the path."""
     from watertap_engine_mcp.chemistry.modified_adm1_microaeration import microaeration_report
@@ -1366,6 +1862,8 @@ def _walk_oxidant_dose(digester, model, warm, oxidant_state, dose_steps, attempt
     if pyo.value(flow) != 0.0 or not flow.fixed:
         raise NativeDigestionRefusal('the oxidant dose was not held at zero through the organic and sulfur walks')
     zero_dose = _oxidant_view(digester, pyo)
+    if capture:
+        zero_dose[CASCADE_LIQUID_KEY] = _liquid_out(digester, pyo)
     path, last = ([], 0.0)
     for target in dose_steps:
         trial, halvings = (target, 0)
@@ -1399,6 +1897,73 @@ def _walk_oxidant_dose(digester, model, warm, oxidant_state, dose_steps, attempt
     dosed = _oxidant_view(digester, pyo)
     h2s0, h2s1 = (zero_dose['biogas_kg_d']['S_h2s'], dosed['biogas_kg_d']['S_h2s'])
     return {**microaeration_report(digester), 'standing': "NON-governing bracket model until calibrated on a dosed digester (PUBLIC-RULE-6dce80fc160d); the dose is the caller's and is never adjusted", 'oxidant_inlet': dict(oxidant_state), 'zero_dose': zero_dose, 'dosed': dosed, 'biogas_h2s_removal_fraction': 1.0 - h2s1 / h2s0 if h2s0 > 0 else None, 'dose_path': {'steps': list(dose_steps), 'path': path}}
+CASCADE_SCENARIO_RULE = "a cascade stage's zero-dose reference and bracket points are solved on the previous stage's liquid in the same scenario; a point not reached upstream is not reached"
+CASCADE_LIQUID_KEY = '_liquid_out'
+
+def _liquid_out(digester, pyo) -> Dict[str, Any]:
+    """The digester's outflow liquid: what a next cascade stage is fed (``digester_cascade.hand_off`` then drops the
+    named states)."""
+    out = digester.liquid_phase.properties_out[0]
+    return {'flow_m3_d': float(pyo.value(out.flow_vol)) * 86400.0, 'conc_kg_m3': {j: float(pyo.value(out.conc_mass_comp[j])) for j in out.conc_mass_comp}, 'cations_kmol_m3': float(pyo.value(out.cations)), 'anions_kmol_m3': float(pyo.value(out.anions))}
+
+def _first(var):
+    return next(iter(var.values())) if var.is_indexed() else var
+
+def _feed_mover(feed_block, pyo):
+    """``move(share, liquid)``: the stage's feed moved from its solved base by ``share`` toward ``liquid`` (its flow,
+    each concentration the liquid names, the strong-ion lumps); share 0 puts the base back exactly. The carried Na, Ca
+    and sulfate molar flows are loads and do not move."""
+    base = {j: float(pyo.value(v)) for (t, j), v in feed_block.conc_mass_comp.items() if t == 0}
+    comps = list(base)
+    flow0 = float(pyo.value(_first(feed_block.flow_vol)))
+    cat0, an0 = (float(pyo.value(_first(feed_block.cations))), float(pyo.value(_first(feed_block.anions))))
+
+    def move(share, liquid):
+        conc = liquid['conc_kg_m3']
+        for j in comps:
+            if j in conc:
+                feed_block.conc_mass_comp[0, j].fix(max(base[j] + share * (float(conc[j]) - base[j]), 1e-09) if share else base[j])
+        feed_block.flow_vol.fix(flow0 + share * (float(liquid['flow_m3_d']) / 86400.0 - flow0))
+        feed_block.cations.fix(cat0 + share * (float(liquid['cations_kmol_m3']) - cat0))
+        feed_block.anions.fix(an0 + share * (float(liquid['anions_kmol_m3']) - an0))
+    return move
+
+def _propagated_zero_dose(digester, model, warm, attempts, pyo, microaeration, move_feed, liquid, stated, *, capture):
+    """CASCADE_SCENARIO_RULE for the zero-dose reference: from the solved dosed stage, the dose to zero and the feed to
+    the previous stage's zero-dose liquid by one share (halved where a step does not converge), the view taken there,
+    and the dosed base restored exactly. Where it is not reached the stage's zero dose stays its own and is marked
+    ``propagated: false`` (the cascade then states no zero-dose reference or removal for the train)."""
+    flow = digester.vapor_inlet_state[0].flow_vol
+    base_state = _snapshot(model)
+    last, trial, halvings = (0.0, 1.0, 0)
+    while last < 1.0:
+        saved = _snapshot(model)
+        flow.fix((1.0 - trial) * stated)
+        move_feed(trial, liquid)
+        t0 = time.monotonic()
+        condition = _solve(warm, model)
+        attempts.append({'lambda': 1.0, 'stage': 'cascade_zero_dose', 'share': trial, 'termination': condition, 'seconds': round(time.monotonic() - t0, 2)})
+        if condition == 'optimal':
+            last, trial = (trial, 1.0)
+            continue
+        _restore(saved)
+        halvings += 1
+        if halvings > MICROAERATION_BRACKET_MAX_HALVINGS:
+            break
+        trial = last + 0.5 * (trial - last)
+    reached = last >= 1.0
+    if reached:
+        view = _oxidant_view(digester, pyo)
+        if capture:
+            view[CASCADE_LIQUID_KEY] = _liquid_out(digester, pyo)
+        microaeration['zero_dose'] = {**view, 'propagated': True}
+        h2s0, h2s1 = (view['biogas_kg_d']['S_h2s'], microaeration['dosed']['biogas_kg_d']['S_h2s'])
+        microaeration['biogas_h2s_removal_fraction'] = 1.0 - h2s1 / h2s0 if h2s0 > 0 else None
+    else:
+        microaeration['zero_dose'] = {**microaeration['zero_dose'], 'propagated': False}
+    _restore(base_state)
+    flow.fix(stated)
+    move_feed(0.0, liquid)
 
 def _bracket_area_band(spec: Dict[str, Any], area_m2) -> Dict[str, Any] | None:
     """The wetted-area band a bracket states ({"wetted_area_m2": {"low", "high", "source"}}), validated; None where the
@@ -1415,15 +1980,20 @@ def _bracket_area_band(spec: Dict[str, Any], area_m2) -> Dict[str, Any] | None:
         raise NativeDigestionRefusal(f'the wetted-area band {low!r}-{high!r} m2 must be positive, ordered and hold the rated area {area_m2!r} m2')
     return {'low': low, 'high': high, 'source': str(band['source'])}
 
-def _bracket_view(digester, pyo, zero_dose) -> Dict[str, float]:
-    """One bracket point: the quantities a micro-aeration reader compares (``MICROAERATION_BRACKET_METRICS``)."""
+def _bracket_view(digester, pyo, zero_dose, capture=False) -> Dict[str, float]:
+    """One bracket point: the quantities a micro-aeration reader compares (``MICROAERATION_BRACKET_METRICS``); a cascade
+    stage's (``capture``) also its own outflow liquid and wet and dry gas flows (CASCADE_SCENARIO_RULE)."""
     from watertap_engine_mcp.chemistry.modified_adm1_microaeration import microaeration_report
     view, unit = (_oxidant_view(digester, pyo), microaeration_report(digester))
     h2s0 = float(zero_dose['biogas_kg_d']['S_h2s'])
     rereduced = unit['s0_rereduction']
-    return {'biogas_h2s_ppmv_dry': view['biogas_h2s_ppmv_dry'], 'biogas_h2s_kg_s_d': view['biogas_kg_d']['S_h2s'], 'biogas_h2s_removal_fraction': 1.0 - view['biogas_kg_d']['S_h2s'] / h2s0 if h2s0 > 0 else None, 'residual_o2_fraction_wet': unit['residual_o2_fraction_wet'], 'liquor_sulfide_kg_s_m3': view['liquor_sulfur_kg_m3']['S_IS'], 'headspace_h2s_oxidised_kg_s_d': unit['headspace_h2s_oxidised_kg_s_d'], 's0_headspace_deposit_kg_s_d': unit['s0_headspace_deposit_kg_s_d'], 's0_to_liquid_kg_s_d': unit['s0_to_liquid_kg_s_d'], 'sulfate_to_liquid_kg_s_d': unit['sulfate_to_liquid_kg_s_d'], 'o2_to_liquid_kg_d': unit['o2_to_liquid_kg_d'], 'liquor_do_kg_m3': unit['liquor_do_kg_m3'], 's0_rereduction_extent_kg_s_d': rereduced['extent_kg_s_d'], 's0_rereduction_extra_o2_kg_d': rereduced['extra_o2_kg_d'], 's0_rereduction_lost_cod_kg_d': rereduced['lost_cod_kg_d'], 'pH': view['pH'], 'methane_kg_cod_d': view['biogas_kg_d']['S_ch4'], 'headspace_oxidation_heat_w': unit['headspace_oxidation_heat_w']}
+    extra = {}
+    if capture:
+        p, wet = (float(view['biogas_pressure_pa']), float(view['biogas_flow_m3_d']))
+        extra = {CASCADE_LIQUID_KEY: _liquid_out(digester, pyo), '_gas_wet_m3_d': wet, '_gas_dry_m3_d': wet * (p - float(view['partial_pressures_pa'].get('H2O', 0.0))) / p}
+    return {**extra, 'biogas_h2s_ppmv_dry': view['biogas_h2s_ppmv_dry'], 'biogas_h2s_kg_s_d': view['biogas_kg_d']['S_h2s'], 'biogas_h2s_removal_fraction': 1.0 - view['biogas_kg_d']['S_h2s'] / h2s0 if h2s0 > 0 else None, 'residual_o2_fraction_wet': unit['residual_o2_fraction_wet'], 'liquor_sulfide_kg_s_m3': view['liquor_sulfur_kg_m3']['S_IS'], 'headspace_h2s_oxidised_kg_s_d': unit['headspace_h2s_oxidised_kg_s_d'], 's0_headspace_deposit_kg_s_d': unit['s0_headspace_deposit_kg_s_d'], 's0_to_liquid_kg_s_d': unit['s0_to_liquid_kg_s_d'], 'sulfate_to_liquid_kg_s_d': unit['sulfate_to_liquid_kg_s_d'], 'o2_to_liquid_kg_d': unit['o2_to_liquid_kg_d'], 'liquor_do_kg_m3': unit['liquor_do_kg_m3'], 's0_rereduction_extent_kg_s_d': rereduced['extent_kg_s_d'], 's0_rereduction_extra_o2_kg_d': rereduced['extra_o2_kg_d'], 's0_rereduction_lost_cod_kg_d': rereduced['lost_cod_kg_d'], 'pH': view['pH'], 'methane_kg_cod_d': view['biogas_kg_d']['S_ch4'], 'headspace_oxidation_heat_w': unit['headspace_oxidation_heat_w']}
 
-def _microaeration_bracket(digester, model, warm, attempts, pyo, microaeration, *, srt_d, area_band):
+def _microaeration_bracket(digester, model, warm, attempts, pyo, microaeration, *, srt_d, area_band, capture=False, upstream=None, move_feed=None):
     """Run the bracket on the solved dosed digester (module constants) and return its record: the base point, every
     edge point with how it was reached, and the envelope (min / max and where) of every reported quantity. Each edge is
     reached from the SOLVED base by a warm re-solve (the move halved where it does not converge, every attempt
@@ -1436,7 +2006,7 @@ def _microaeration_bracket(digester, model, warm, attempts, pyo, microaeration, 
     area_var = digester.headspace_wetted_area[0]
     base_area = float(pyo.value(area_var))
     base_state = _snapshot(model)
-    base_view = _bracket_view(digester, pyo, zero_dose)
+    base_view = _bracket_view(digester, pyo, zero_dose, capture)
 
     def walk(setter, start, target, label):
         """Move one quantity from ``start`` to ``target`` by warm solves; True when the edge is reached."""
@@ -1461,16 +2031,30 @@ def _microaeration_bracket(digester, model, warm, attempts, pyo, microaeration, 
 
     def edge(parameter, which, value, base, setter, source):
         label = f'{parameter}:{which}'
-        if value == base:
-            points.append({'parameter': parameter, 'edge': which, 'value': value, 'base_value': base, 'source': source, 'status': 'at_base', **base_view})
+        head = {'parameter': parameter, 'edge': which, 'value': value, 'base_value': base, 'source': source}
+        up = None if upstream is None else upstream.get(label)
+        if upstream is not None and (up is None or up['status'] == 'not_reached'):
+            points.append({**head, 'status': 'not_reached', 'upstream': 'not reached upstream'})
             return
-        reached = walk(setter, base, value, label)
-        record = {'parameter': parameter, 'edge': which, 'value': value, 'base_value': base, 'source': source, 'status': 'solved' if reached else 'not_reached'}
+        feed_moves = up is not None and up['status'] != 'at_base'
+        if value == base and (not feed_moves):
+            points.append({**head, 'status': 'at_base', **base_view})
+            return
+
+        def move(share):
+            if value != base:
+                setter(base + share * (value - base))
+            if feed_moves:
+                move_feed(share, up[CASCADE_LIQUID_KEY])
+        reached = walk(move, 0.0, 1.0, label)
+        record = {**head, 'status': 'solved' if reached else 'not_reached', **({'upstream': "fed the previous stage's liquid at this point"} if feed_moves else {})}
         if reached:
-            record.update(_bracket_view(digester, pyo, zero_dose))
+            record.update(_bracket_view(digester, pyo, zero_dose, capture))
         points.append(record)
         _restore(base_state)
         setter(base)
+        if feed_moves:
+            move_feed(0.0, up[CASCADE_LIQUID_KEY])
     for name in MICROAERATION_BRACKET_PARAMETERS:
         parameter = EXT.parameter(name)
         low, high = (parameter.low, parameter.high)
@@ -1545,6 +2129,73 @@ def _walk_struvite(payload: Dict[str, Any], sulfur: Dict[str, float]) -> Dict[st
     if values and (not sulfur):
         raise NativeDigestionRefusal("the walk feeds struvite to a digester whose feed carries no sulfur: struvite is the S/Fe digester's, built only for a feed with sulfur (S_SO4, S_IS or X_Sorg)")
     return values
+CASCADE_VFA_STATES = ('S_ac', 'S_pro', 'S_bu', 'S_va')
+CASCADE_WARM_MAP_RULE = 'a cascade stage whose warm state does not map onto its built model starts cold, by name (native_start.cascade_warm_state_dropped)'
+
+def _solve_cascade(digest, kwargs: Dict[str, Any], cascade: Dict[str, Any]) -> Dict[str, Any]:
+    """``digester_cascade.CASCADE_RULE``: the stages in order, each through ``_solve_with_start_fallbacks(digest, ...)``
+    at its share of the rated geometry, wetted area and oxidant, stage 1 on the translated feed and every later one on
+    the previous stage's whole liquid; the answer is the last stage's, with the collected gas, the governing basin, the
+    combined micro-aeration block, every stage's line (``cascade``) and the cascade's warm state."""
+    import digester_cascade as dc
+    fractions, n = (cascade['fractions'], len(cascade['fractions']))
+    flow = float(kwargs['flow_m3_d'])
+    warm = dc.stage_warm_starts(kwargs.get('warm_start'), n)
+    area = kwargs.get('headspace_wetted_area_m2')
+    feed, feed_flow, not_handed, upstream = (kwargs['adm1_feed'], flow, {}, None)
+    answers, lines, attempts = ([], [], [])
+    try:
+        for i, fraction in enumerate(fractions):
+            stage = {**kwargs, 'adm1_feed': feed, 'flow_m3_d': feed_flow, 'warm_start': warm[i], 'volume_liquid_m3': float(kwargs['volume_liquid_m3']) * fraction, 'volume_vapor_m3': float(kwargs['volume_vapor_m3']) * fraction, 'evidence': dc.stage_evidence(kwargs['evidence'], i, fraction, n), 'oxidant_inlet': dc.stage_oxidant(kwargs.get('oxidant_inlet'), fraction), 'headspace_wetted_area_m2': None if area is None else float(area) * fraction, 'microaeration_bracket': dc.stage_bracket(kwargs.get('microaeration_bracket'), fraction)}
+            if n > 1:
+                stage['cascade_capture'] = True
+            if i > 0:
+                stage['continuation'] = None
+                for key in ('sodium_mol_l', 'calcium_mol_l', 'sulfate_mol_l'):
+                    stage[key] = float(kwargs.get(key) or 0.0) * flow / feed_flow
+                if upstream is not None:
+                    stage['cascade_upstream'] = upstream
+            dropped = None
+            try:
+                try:
+                    ad = _solve_with_start_fallbacks(digest, stage)
+                except WarmStateMapRefusal as exc:
+                    if stage['warm_start'] is None:
+                        raise
+                    dropped = str(exc)[:600]
+                    ad = _solve_with_start_fallbacks(digest, {**stage, 'warm_start': None})
+            except NativeDigestionRefusal as exc:
+                raise NativeDigestionRefusal(f"cascade stage {i + 1} of {n} ({fraction:.4g} of the train's volume): {exc}") from exc
+            if dropped is not None:
+                ad = {**ad, 'native_start': {**dict(ad.get('native_start') or {}), 'cascade_warm_state_dropped': {'rule': CASCADE_WARM_MAP_RULE, 'why': dropped}}}
+            answers.append(ad)
+            lines.append(dc.stage_summary(i, ad, fraction=fraction, volume_liquid_m3=stage['volume_liquid_m3'], feed_flow_m3_d=feed_flow, vfa_states=CASCADE_VFA_STATES, not_handed=not_handed))
+            attempts.extend(({**a, 'cascade_stage': i + 1} for a in ad.get('attempts') or ()))
+            feed, not_handed = dc.hand_off(ad['liquid'], MICROAERATION_STATES)
+            feed_flow = float(ad['liquid']['flow_m3_d'])
+            upstream = dc.scenario_upstream(ad.get('microaeration'), CASCADE_LIQUID_KEY, MICROAERATION_STATES)
+        answer = dict(answers[-1])
+        answer['vapor'] = dc.mixed_gas([a['vapor'] for a in answers])
+        answer['basin'] = dc.governing_basin(answers)
+        answer['washed_out_groups'] = sorted({g for a in answers for g in a.get('washed_out_groups') or ()})
+        micro = [a.get('microaeration') for a in answers]
+        if any((m is not None for m in micro)):
+            if any((m is None for m in micro)):
+                raise NativeDigestionRefusal('the oxidant was dosed to some stages of the cascade and not others')
+            answer['microaeration'] = dc.combined_microaeration(micro, [a['vapor'] for a in answers], MICROAERATION_BRACKET_METRICS)
+    except dc.CascadeRequestError as exc:
+        raise NativeDigestionRefusal(str(exc)) from exc
+    sulfur = [a.get('sulfur_iron') for a in answers]
+    if all((isinstance(r, dict) for r in sulfur)):
+        answer['sulfur_iron'] = dc.train_sulfur_iron(sulfur, answer['vapor'])
+    residuals = [a.get('final_equation_residual_max') or {} for a in answers]
+    answer['final_equation_residual_max'] = max(residuals, key=lambda r: abs(float(r.get('max_abs') or 0.0)))
+    answer['hydraulic_retention_time_d'] = math.fsum((line['hydraulic_retention_time_d'] for line in lines))
+    answer['attempts'] = attempts
+    answer['native_start'] = {**dict(answers[0].get('native_start') or {}), 'cascade_stages': [dict(a.get('native_start') or {}) for a in answers]}
+    answer['warm_state'] = dc.cascade_warm_state([a.get('warm_state') for a in answers], template=str(kwargs['engine_template_name']), fractions=fractions)
+    answer['cascade'] = {'rule': dc.CASCADE_RULE, 'source': cascade['source'], 'stage_volume_fractions': fractions, 'stages': lines}
+    return answer
 
 def solve_native_digestion(payload: Dict[str, Any]) -> Dict[str, Any]:
     """One digester node, per train: translate, digest, translate back. ``payload``:
@@ -1585,13 +2236,20 @@ def solve_native_digestion(payload: Dict[str, Any]) -> Dict[str, Any]:
     answer's ``digester.kinetics.feed_hydrolysis`` records the rates sent and the rates the solved block held.
     Optional ``rate_temperature_basis`` / ``free_ammonia_basis`` (adm1_cstr only): a named kernel basis
     (``solve_digester``); ``digester.kinetics.rate_temperature`` / ``free_ammonia`` record what answered.
+    Optional ``headspace_pressure_pa`` (any preset): the digester's gas space held at the site pressure plus its roof's
+    or cover's gauge (`COVER_HEADSPACE_RULE`); ``digester.cover_headspace`` records the pressure stated and solved.
+    Optional ``cascade`` ({stage_volume_fractions, source}; adm1_cstr only): the train is N digesters in series
+    (``digester_cascade.CASCADE_RULE``); ``geometry`` and the wetted area are the train's, shared by the fractions, the
+    oxidant is dosed to every stage in the same share; ``digester`` is the last stage's answer with the collected gas,
+    the governing basin and ``digester.cascade`` (every stage's line).
     """
     for key in ('flow_m3_d', 'temperature_k', 'asm2d_kg_m3', 'cations_kmol_m3', 'anions_kmol_m3', 'translator', 'geometry', 'evidence'):
         if key not in payload:
             raise NativeDigestionRefusal(f'native digestion request lacks {key}')
     template = str(payload.get('engine_template_name') or 'adm1_uasb')
-    if template not in SINGLE_CSTR_TEMPLATES:
-        raise NativeDigestionRefusal(f'{template!r} is not a single-CSTR digester preset ({sorted(SINGLE_CSTR_TEMPLATES)})')
+    if template not in NATIVE_TEMPLATES:
+        raise NativeDigestionRefusal(f'{template!r} is not a native digester preset: a single-CSTR preset or the retained kernel digester ({sorted(NATIVE_TEMPLATES)})')
+    headspace_pressure_pa = payload.get('headspace_pressure_pa')
     heaviside = payload['translator']
     if not str(heaviside.get('source') or '').strip() or not float(heaviside.get('heaviside_k') or 0) > 0:
         raise NativeDigestionRefusal("the translator's heaviside_k is a declared numerical conditioning with its source")
@@ -1651,7 +2309,13 @@ def solve_native_digestion(payload: Dict[str, Any]) -> Dict[str, Any]:
         blend_sulfur = _walk_sulfur({'sulfur_iron_kg_m3': source.get('sulfur_iron_kg_m3'), 'sulfate_mol_l': source.get('sulfate_mol_l', 0.0)})
         tb = translated(source['asm2d_kg_m3'], source['cations_kmol_m3'], source['anions_kmol_m3'], blend_fixes, blend_adm1_fixes, source.get('biochemical_split'), blend_sulfur)
         continuation = {**(continuation or {}), 'lambda0': 0.0, 'steps': sd_steps, 'inoculum_kg_cod_m3': 0.0, 'buffer_share': 0.0, 'blend_from': {'conc_kg_m3': dict(tb['conc_kg_m3']), 'cations_kmol_m3': float(source['cations_kmol_m3']), 'anions_kmol_m3': float(source['anions_kmol_m3']), **{k: float(source.get(k) or 0.0) for k in ('sodium_mol_l', 'calcium_mol_l', 'sulfate_mol_l')}, 'source': str(source['source'])}, 'step_down': {'ruling': str(step_down['ruling']), 'source': str(step_down['source']), 'rule': STEP_DOWN_RULE, 'steps': sd_steps}}
-    ad = _solve_with_start_fallbacks(solve_digester, dict(flow_m3_d=flow, temperature_k=temperature, adm1_feed=t1, volume_liquid_m3=payload['geometry']['volume_liquid_m3'], volume_vapor_m3=payload['geometry']['volume_vapor_m3'], evidence=payload['evidence'], continuation=continuation, budget_seconds=int(payload.get('budget_seconds', 600)), adm1_fixes=adm1_fixes, sodium_mol_l=float(payload.get('sodium_mol_l', 0.0)), calcium_mol_l=float(payload.get('calcium_mol_l', 0.0)), sulfate_mol_l=float(payload.get('sulfate_mol_l', 0.0)), engine_template_name=template, oxidant_inlet=payload.get('oxidant_inlet'), headspace_wetted_area_m2=payload.get('headspace_wetted_area_m2'), microaeration_bracket=payload.get('microaeration_bracket'), warm_start=payload.get('warm_start'), hydrolysis_rates_d=payload.get('hydrolysis_rates_d'), rate_temperature_basis=payload.get('rate_temperature_basis'), free_ammonia_basis=payload.get('free_ammonia_basis')))
+    import digester_cascade as _cascade
+    try:
+        cascade = _cascade.cascade_request(payload.get('cascade'), template=template, kernel_templates=KERNEL_TEMPLATES, retained=payload.get('retention') is not None, step_down=payload.get('step_down') is not None)
+    except _cascade.CascadeRequestError as exc:
+        raise NativeDigestionRefusal(str(exc)) from exc
+    solve = _solve_with_start_fallbacks if cascade is None else lambda digest, kwargs: _solve_cascade(digest, kwargs, cascade)
+    ad = solve(solve_digester, dict(flow_m3_d=flow, temperature_k=temperature, adm1_feed=t1, volume_liquid_m3=payload['geometry']['volume_liquid_m3'], volume_vapor_m3=payload['geometry']['volume_vapor_m3'], evidence=payload['evidence'], continuation=continuation, budget_seconds=int(payload.get('budget_seconds', 600)), adm1_fixes=adm1_fixes, sodium_mol_l=float(payload.get('sodium_mol_l', 0.0)), calcium_mol_l=float(payload.get('calcium_mol_l', 0.0)), sulfate_mol_l=float(payload.get('sulfate_mol_l', 0.0)), engine_template_name=template, oxidant_inlet=payload.get('oxidant_inlet'), headspace_wetted_area_m2=payload.get('headspace_wetted_area_m2'), microaeration_bracket=payload.get('microaeration_bracket'), warm_start=payload.get('warm_start'), hydrolysis_rates_d=payload.get('hydrolysis_rates_d'), rate_temperature_basis=payload.get('rate_temperature_basis'), free_ammonia_basis=payload.get('free_ammonia_basis'), retention=payload.get('retention'), headspace_pressure_pa=headspace_pressure_pa))
     warm_state = ad.pop('warm_state', None)
     dosed = payload.get('oxidant_inlet') is not None
     carried_s0 = dosed or WALK_ELEMENTAL_SULFUR_STATE in sulfur or bool(iron)

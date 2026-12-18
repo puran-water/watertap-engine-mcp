@@ -13,7 +13,7 @@ from idaes.core.util.exceptions import ConfigurationError
 from watertap.property_models.unit_specific.anaerobic_digestion.adm1_properties_vapor import ADM1_vaporParameterData, ADM1_vaporStateBlockData, _ADM1_vaporStateBlock
 from watertap.property_models.unit_specific.anaerobic_digestion.modified_adm1_properties import ModifiedADM1ParameterData, ModifiedADM1StateBlockData, _ModifiedADM1StateBlock
 from watertap.unit_models.anaerobic_digester import ADData, ADScaler
-from watertap_engine_mcp.chemistry.modified_adm1_kernel import CARRIER_BASIS, KernelADM1ReactionBlockData, KernelADM1ReactionParameterData, KernelReactionScaler, _KernelReactionBlock, kernel_parameter_symbols, record_inhibition
+from watertap_engine_mcp.chemistry.modified_adm1_kernel import CARRIER_BASIS, KernelADM1ReactionBlockData, KernelADM1ReactionParameterData, KernelReactionScaler, _KernelReactionBlock, kernel_parameter_symbols, potassium_mol_l, record_inhibition
 from watertap_engine_mcp.chemistry.pyomo_compiler import compile_pyomo
 from puran_mcp_support.chemistry.evaluator import evaluate
 from puran_mcp_support.chemistry.madm1_speciation import ION_PAIRS
@@ -234,6 +234,7 @@ def _sfe_symbols(block) -> dict[str, Any]:
     symbols['H_ion'] = 10 ** (-block.pH)
     symbols['NH3_M'] = block.conc_mol_nh3 / molar
     symbols['Na_M'] = block.sodium_mol_l / molar
+    symbols['K_M'] = potassium_mol_l(block)
     symbols['H2S_free_kg_S_m3'] = block.conc_mol_h2s / molar * params.sfe_parameter['MW_S']
     symbols['competition_floor_kg_m3'] = params.kernel_numerical_floor['competition_floor_kg_m3']
     symbols['pao_ratio_floor_kg_m3'] = params.kernel_numerical_floor['pao_ratio_floor_kg_m3']
@@ -526,8 +527,9 @@ class SFEADData(ADData):
         super().build()
         liquid = self.config.liquid_property_package
         vapor = self.config.vapor_property_package
-        if 'S_IS' not in liquid.component_list or 'S_h2s' not in vapor.component_list:
-            raise ConfigurationError(f'{self.name}: the S/Fe digester needs S_IS in the liquid package and S_h2s in the vapor package')
+        missing = [f'{side} package {package.name} has no {component}' for side, package, component in (('liquid', liquid, 'S_IS'), ('vapor', vapor, 'S_h2s')) if component not in package.component_list]
+        if missing:
+            raise ConfigurationError(f'{self.name}: the S/Fe digester needs S_IS in the liquid package and S_h2s in the vapor package; missing: {'; '.join(missing)}')
         rp = self.config.reaction_package
         if not hasattr(rp, 'sfe_parameter'):
             raise ConfigurationError(f'{self.name}: the S/Fe digester needs the S/Fe kernel reaction package')

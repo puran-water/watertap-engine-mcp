@@ -85,6 +85,7 @@ class UnitInstance:
     config: Dict[str, Any] = field(default_factory=dict)
     engineering_inputs: Dict[str, float] = field(default_factory=dict)
     fixed_vars: Dict[str, float] = field(default_factory=dict)
+    native_fixed_vars: List[str] = field(default_factory=list)
     scaling_factors: Dict[str, float] = field(default_factory=dict)
     zo_config: Dict[str, Any] = field(default_factory=dict)
     costing_enabled: bool = False
@@ -268,20 +269,27 @@ class FlowsheetSession:
         self._update_timestamp()
         return conn
 
-    def fix_variable(self, unit_id: str, var_name: str, value: float) -> None:
+    def fix_variable(self, unit_id: str, var_name: str, value: float, *, native: bool=False) -> None:
         """Fix a variable value on a unit.
 
         Args:
             unit_id: Unit ID
             var_name: Variable name
-            value: Value to fix
+            value: Value to fix, in the declared literal's storage unit, or in the variable's native unit when
+                ``native`` (core.fix_units.FIX_UNIT_BOUNDARY_RULE)
+            native: the value is native and the build applies it unconverted
 
         Raises:
             KeyError: If unit not found
         """
         if unit_id not in self.units:
             raise KeyError(f"Unit '{unit_id}' not found")
-        self.units[unit_id].fixed_vars[var_name] = value
+        unit = self.units[unit_id]
+        unit.fixed_vars[var_name] = value
+        if native and var_name not in unit.native_fixed_vars:
+            unit.native_fixed_vars.append(var_name)
+        elif not native and var_name in unit.native_fixed_vars:
+            unit.native_fixed_vars.remove(var_name)
         self._update_timestamp()
 
     def set_engineering_inputs(self, unit_id: str, inputs: Dict[str, float]) -> None:
@@ -306,6 +314,8 @@ class FlowsheetSession:
         if var_name not in self.units[unit_id].fixed_vars:
             raise KeyError(f"Variable '{var_name}' not fixed on unit '{unit_id}'")
         del self.units[unit_id].fixed_vars[var_name]
+        if var_name in self.units[unit_id].native_fixed_vars:
+            self.units[unit_id].native_fixed_vars.remove(var_name)
         self._update_timestamp()
 
     def set_scaling_factor(self, unit_id: str, var_name: str, factor: float) -> None:

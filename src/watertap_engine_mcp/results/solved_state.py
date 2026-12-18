@@ -658,18 +658,26 @@ def _masm2d_process_health(rblock, unit_type: str) -> dict:
     add('R1', m(S_O2, KL_O2) * Xratio, {'O2': m(S_O2, KL_O2), 'X_ratio': Xratio})
     add('R2', (hL_NO3 if hL_NO3 is not None else 1.0) * off(KL_O2, S_O2) * m(S_NO3, KL_NO3) * Xratio, {'anoxic_env': off(KL_O2, S_O2) * m(S_NO3, KL_NO3), 'X_ratio': Xratio})
     add('R3', (hL_fe if hL_fe is not None else 1.0) * off(KL_O2, S_O2) * off(KL_NO3, S_NO3) * Xratio, {'anaerobic_env': off(KL_O2, S_O2) * off(KL_NO3, S_NO3), 'X_ratio': Xratio})
-    nutH = lambda: m(S_NH4, KH_NH4) * m(S_PO4, KH_PO4)
-    add('R4', m(S_O2, KH_O2) * m(S_F, K_F) * frac_F * nutH(), {'O2': m(S_O2, KH_O2), 'S_F': m(S_F, K_F), 'frac_F': frac_F, 'NH4': m(S_NH4, KH_NH4), 'PO4': m(S_PO4, KH_PO4)})
-    add('R5', m(S_O2, KH_O2) * m(S_A, KH_A) * frac_A * nutH(), {'O2': m(S_O2, KH_O2), 'S_A': m(S_A, KH_A), 'frac_A': frac_A, 'NH4': m(S_NH4, KH_NH4), 'PO4': m(S_PO4, KH_PO4)})
-    add('R6', (hH_NO3 if hH_NO3 is not None else 1.0) * off(KH_O2, S_O2) * m(S_F, K_F) * frac_F * m(S_NO3, KH_NO3) * nutH(), {'O2_off': off(KH_O2, S_O2), 'S_F': m(S_F, K_F), 'frac_F': frac_F, 'NO3': m(S_NO3, KH_NO3), 'NH4': m(S_NH4, KH_NH4), 'PO4': m(S_PO4, KH_PO4)})
-    add('R7', (hH_NO3 if hH_NO3 is not None else 1.0) * off(KH_O2, S_O2) * m(S_A, KH_A) * frac_A * m(S_NO3, KH_NO3) * nutH(), {'O2_off': off(KH_O2, S_O2), 'S_A': m(S_A, KH_A), 'frac_A': frac_A, 'NO3': m(S_NO3, KH_NO3), 'NH4': m(S_NH4, KH_NH4), 'PO4': m(S_PO4, KH_PO4)})
+    branch = getattr(rblock, 'nox_n_source_rate', None)
+    K_N_stated = param('K_NO3_N_source')
+
+    def n_source(rxn, K_NH4, K_NO3):
+        nh4 = m(S_NH4, K_NH4)
+        if branch is None or rxn not in branch:
+            return nh4
+        return nh4 + off(K_NH4, S_NH4) * m(S_NO3, K_N_stated if K_N_stated is not None else K_NO3)
+    nutH = lambda rxn: n_source(rxn, KH_NH4, KH_NO3) * m(S_PO4, KH_PO4)
+    add('R4', m(S_O2, KH_O2) * m(S_F, K_F) * frac_F * nutH('R4'), {'O2': m(S_O2, KH_O2), 'S_F': m(S_F, K_F), 'frac_F': frac_F, 'NH4': m(S_NH4, KH_NH4), 'N_source': n_source('R4', KH_NH4, KH_NO3), 'PO4': m(S_PO4, KH_PO4)})
+    add('R5', m(S_O2, KH_O2) * m(S_A, KH_A) * frac_A * nutH('R5'), {'O2': m(S_O2, KH_O2), 'S_A': m(S_A, KH_A), 'frac_A': frac_A, 'NH4': m(S_NH4, KH_NH4), 'N_source': n_source('R5', KH_NH4, KH_NO3), 'PO4': m(S_PO4, KH_PO4)})
+    add('R6', (hH_NO3 if hH_NO3 is not None else 1.0) * off(KH_O2, S_O2) * m(S_F, K_F) * frac_F * m(S_NO3, KH_NO3) * nutH('R6'), {'O2_off': off(KH_O2, S_O2), 'S_F': m(S_F, K_F), 'frac_F': frac_F, 'NO3': m(S_NO3, KH_NO3), 'NH4': m(S_NH4, KH_NH4), 'N_source': n_source('R6', KH_NH4, KH_NO3), 'PO4': m(S_PO4, KH_PO4)})
+    add('R7', (hH_NO3 if hH_NO3 is not None else 1.0) * off(KH_O2, S_O2) * m(S_A, KH_A) * frac_A * m(S_NO3, KH_NO3) * nutH('R7'), {'O2_off': off(KH_O2, S_O2), 'S_A': m(S_A, KH_A), 'frac_A': frac_A, 'NO3': m(S_NO3, KH_NO3), 'NH4': m(S_NH4, KH_NH4), 'N_source': n_source('R7', KH_NH4, KH_NO3), 'PO4': m(S_PO4, KH_PO4)})
     add('R8', off(KH_O2, S_O2) * off(KH_NO3, S_NO3) * m(S_F, K_fe), {'O2_off': off(KH_O2, S_O2), 'NO3_off': off(KH_NO3, S_NO3), 'S_F': m(S_F, K_fe)})
     add('R9', decay_env(KH_O2, KH_NO3, hH_NO3_end), {'decay_env': decay_env(KH_O2, KH_NO3, hH_NO3_end)})
     add('R10', m(S_A, KP_A) * X_PP_frac, {'S_A': m(S_A, KP_A), 'X_PP_frac': X_PP_frac})
     add('R11', m(S_O2, KP_O2) * m(S_PO4, KP_P) * X_PHA_frac * M_PPmax_raw, {'O2': m(S_O2, KP_O2), 'PO4': m(S_PO4, KP_P), 'X_PHA_frac': X_PHA_frac, 'PP_headroom': M_PPmax_disp})
     add('R12', (hP_NO3 if hP_NO3 is not None else 1.0) * off(KP_O2, S_O2) * m(S_NO3, KP_NO3) * m(S_PO4, KP_P) * X_PHA_frac * M_PPmax_raw, {'O2_off': off(KP_O2, S_O2), 'NO3': m(S_NO3, KP_NO3), 'PO4': m(S_PO4, KP_P), 'X_PHA_frac': X_PHA_frac, 'PP_headroom': M_PPmax_disp})
-    add('R13', m(S_O2, KP_O2) * m(S_NH4, KP_NH4) * m(S_PO4, KP_PO4) * X_PHA_frac, {'O2': m(S_O2, KP_O2), 'NH4': m(S_NH4, KP_NH4), 'PO4': m(S_PO4, KP_PO4), 'X_PHA_frac': X_PHA_frac})
-    add('R14', (hP_NO3 if hP_NO3 is not None else 1.0) * off(KP_O2, S_O2) * m(S_NO3, KP_NO3) * m(S_NH4, KP_NH4) * m(S_PO4, KP_PO4) * X_PHA_frac, {'O2_off': off(KP_O2, S_O2), 'NO3': m(S_NO3, KP_NO3), 'NH4': m(S_NH4, KP_NH4), 'PO4': m(S_PO4, KP_PO4), 'X_PHA_frac': X_PHA_frac})
+    add('R13', m(S_O2, KP_O2) * n_source('R13', KP_NH4, KP_NO3) * m(S_PO4, KP_PO4) * X_PHA_frac, {'O2': m(S_O2, KP_O2), 'NH4': m(S_NH4, KP_NH4), 'N_source': n_source('R13', KP_NH4, KP_NO3), 'PO4': m(S_PO4, KP_PO4), 'X_PHA_frac': X_PHA_frac})
+    add('R14', (hP_NO3 if hP_NO3 is not None else 1.0) * off(KP_O2, S_O2) * m(S_NO3, KP_NO3) * n_source('R14', KP_NH4, KP_NO3) * m(S_PO4, KP_PO4) * X_PHA_frac, {'O2_off': off(KP_O2, S_O2), 'NO3': m(S_NO3, KP_NO3), 'NH4': m(S_NH4, KP_NH4), 'N_source': n_source('R14', KP_NH4, KP_NO3), 'PO4': m(S_PO4, KP_PO4), 'X_PHA_frac': X_PHA_frac})
     add('R15', decay_env(KP_O2, KP_NO3, hP_NO3_end), {'decay_env': decay_env(KP_O2, KP_NO3, hP_NO3_end)})
     add('R16', decay_env(KP_O2, KP_NO3, hPP_NO3_end), {'decay_env': decay_env(KP_O2, KP_NO3, hPP_NO3_end)})
     add('R17', decay_env(KP_O2, KP_NO3, hPHA_NO3_end), {'decay_env': decay_env(KP_O2, KP_NO3, hPHA_NO3_end)})
@@ -694,7 +702,8 @@ def _masm2d_process_health(rblock, unit_type: str) -> dict:
     positive = [x for x in substrate_monods if x and x > 0]
     min_monod = min(positive) if positive else 1.0
     min_margin = _pct0(min_monod)
-    factors = [{'type': 'O2 limitation (heterotroph)', 'value': _pct0(m(S_O2, KH_O2))}, {'type': 'NO3 limitation (anoxic heterotroph)', 'value': _pct0(m(S_NO3, KH_NO3))}, {'type': 'SF substrate limitation', 'value': _pct0(m(S_F, K_F))}, {'type': 'SA substrate limitation', 'value': _pct0(m(S_A, KH_A))}, {'type': 'NH4 limitation (autotroph)', 'value': _pct0(m(S_NH4, KA_NH4))}, {'type': 'NH4 limitation (heterotroph)', 'value': _pct0(m(S_NH4, KH_NH4))}, {'type': 'PO4 limitation (autotroph)', 'value': _pct0(m(S_PO4, KA_PO4))}, {'type': 'O2 limitation (autotroph nitrifier)', 'value': _pct0(m(S_O2, KA_O2))}]
+    row_H = next((r for r in ('R5', 'R4', 'R7', 'R6') if branch is not None and r in branch), None)
+    factors = [{'type': 'O2 limitation (heterotroph)', 'value': _pct0(m(S_O2, KH_O2))}, {'type': 'NO3 limitation (anoxic heterotroph)', 'value': _pct0(m(S_NO3, KH_NO3))}, {'type': 'SF substrate limitation', 'value': _pct0(m(S_F, K_F))}, {'type': 'SA substrate limitation', 'value': _pct0(m(S_A, KH_A))}, {'type': 'NH4 limitation (autotroph)', 'value': _pct0(m(S_NH4, KA_NH4))}, *([{'type': 'N-source limitation (heterotroph: NH4, else NO3)', 'value': _pct0(n_source(row_H, KH_NH4, KH_NO3))}, {'type': 'NH4 limitation alone (heterotroph; diagnostic: the NO3 branch carries growth below it)', 'value': _pct0(m(S_NH4, KH_NH4))}] if row_H is not None else [{'type': 'NH4 limitation (heterotroph)', 'value': _pct0(m(S_NH4, KH_NH4))}]), {'type': 'PO4 limitation (autotroph)', 'value': _pct0(m(S_PO4, KA_PO4))}, {'type': 'O2 limitation (autotroph nitrifier)', 'value': _pct0(m(S_O2, KA_O2))}]
     factors.sort(key=lambda x: x['value'], reverse=True)
     return {'success': True, 'engine': 'masm2d', 'unit_type': unit_type, 'strategy': 'reconstruct_inlined_factors', 'convention': 'factor in [0,1] (1=no limitation); inhibition_pct = 100*(1-factor)', 'decay_switch': decay_switch, 'dissolved_oxygen_mg_l': S_O2 * 1000.0, 'nh4_mg_l_n': S_NH4 * 1000.0, 'no3_mg_l_n': S_NO3 * 1000.0, 'po4_mg_l_p': S_PO4 * 1000.0, 'process_inhibition': rows, 'inhibition_factors': factors, 'health_assessment': {'status': _health_status(max_inhibition), 'max_inhibition': round(max_inhibition, 2), 'limiting_process': limiting_process}, 'safety_assessment': {'status': _safety_status(min_margin), 'min_safety_margin': round(min_margin, 2), 'limiting_process': 'substrate_Monod'}, 'rate_reconstruction_check': rate_checks}
 _ASM2D_STOCK_PROCESS_META = {'R1': ('Aerobic Hydrolysis', 'hydrolysis'), 'R2': ('Anoxic Hydrolysis', 'hydrolysis'), 'R3': ('Anaerobic Hydrolysis', 'hydrolysis'), 'R4': ('Aerobic Heterotroph Growth on S_F', 'growth'), 'R5': ('Aerobic Heterotroph Growth on S_A', 'growth'), 'R6': ('Anoxic Heterotroph Growth on S_F (denit)', 'growth'), 'R7': ('Anoxic Heterotroph Growth on S_A (denit)', 'growth'), 'R8': ('Fermentation', 'growth'), 'R9': ('Heterotroph Lysis', 'lysis'), 'R10': ('PAO PHA Storage', 'storage'), 'R11': ('Aerobic PP Storage', 'storage'), 'R12': ('Anoxic PP Storage', 'storage'), 'R13': ('Aerobic PAO Growth', 'growth'), 'R14': ('Anoxic PAO Growth', 'growth'), 'R15': ('PAO Lysis', 'lysis'), 'R16': ('PP Lysis', 'lysis'), 'R17': ('PHA Lysis', 'lysis'), 'R18': ('Autotroph Aerobic Growth (Nitrification)', 'growth'), 'R19': ('Autotroph Lysis', 'lysis'), 'R20': ('Chemical P Precipitation', 'precipitation'), 'R21': ('Chemical P Re-dissolution', 'redissolution')}

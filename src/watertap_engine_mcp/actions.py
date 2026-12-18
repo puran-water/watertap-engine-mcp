@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from functools import wraps
 from html import escape
+import contextvars
 import importlib.util
 from io import StringIO
 import json
@@ -20,7 +21,7 @@ import uuid
 from enum import Enum
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic import Field as PydField
 from pydantic import model_validator as pyd_model_validator
@@ -29,11 +30,13 @@ ensure_engineering_utils_importable()
 from watertap_engine_mcp.core import PropertyPackageType, PROPERTY_PACKAGES, get_property_package_spec, get_session_preset as get_session_preset_from_registry, list_session_presets as list_session_presets_registry, TRANSLATORS, get_translator, check_compatibility, UnitCategory, UNITS, get_unit_spec as get_unit_spec_from_registry, list_units as list_units_registry, SessionConfig, FlowsheetSession
 from watertap_engine_mcp.core.roles import RoleResolver, normalize_role
 from watertap_engine_mcp.core.session import SessionStatus
+from watertap_engine_mcp.core.fix_units import conversion_pair, refuse_equivalents, required_fix_unit_lookup
 from watertap_engine_mcp.core.unit_registry import compile_engineering_inputs, effective_engineering_inputs, effective_required_fixes, normalize_profile_package_config, resolve_engineering_input, resolve_unit_support, supported_profiles as supported_unit_profiles, costing_supported_units as registry_costing_supported_units, unit_input_contract_summary, unit_supports_costing_package
 from watertap_engine_mcp.core.downstream_handoff_contract import list_downstream_handoff_profiles as list_downstream_handoff_profiles_registry, validate_downstream_handoff_payload
 from watertap_engine_mcp.core.modified_asm2d_kinetics import MODIFIED_ASM2D_KINETICS_KEY, ROUTES_RULING_ID as MODIFIED_ASM2D_ROUTES_RULING_ID, TEMPLATE_KINETICS_RULING_ID, ModifiedAsm2dKineticsRefused, built_reaction_parameters, fix_parameters, fix_reaction_parameters, stated_feed_temperature_c
-from watertap_engine_mcp.core.modified_asm2d_reaction_config import REACTION_CONFIG_TARGET, ReactionConfigRefused, apply_reaction_config, reaction_config_target, reaction_package_options, session_reaction_config
+from watertap_engine_mcp.core.modified_asm2d_reaction_config import REACTION_CONFIG_TARGET, SESSION_ROUTE_RULING_ID as REACTION_CONFIG_SESSION_ROUTE_RULING_ID, ReactionConfigRefused, apply_reaction_config, growth_n_source_record, reaction_config_target, reaction_package_options, session_reaction_config
 from watertap_engine_mcp.utils import JobManager, JobStatus
+from watertap_engine_mcp.utils.job_manager import JobStartRefused
 from watertap_engine_mcp.templates import build_template, list_template_specs, serialize_template_spec
 from puran_mcp_support.engineering.models.flowsheet_solve_result import SolveResult
 from puran_mcp_support.engineering import run_timing as _run_timing
@@ -621,9 +624,12 @@ def _effective_required_fixes(unit_inst: Any, spec: Any, default_property_packag
 _SPECIAL_REQUIRED_FIX_UNIT_LITERALS = frozenset({'-', '%', 'NTU', 'kg additive/kg feed'})
 
 def _required_fix_unit_lookup() -> Dict[str, tuple[Any, Any]]:
-    """Return supported unit conversions for registry required-fix values."""
-    from pyomo.environ import units as pyunits
-    return {'1/h': (pyunits.hr ** (-1), pyunits.hr ** (-1)), '1/s': (pyunits.s ** (-1), pyunits.s ** (-1)), 'K': (pyunits.K, pyunits.K), 'Pa': (pyunits.Pa, pyunits.Pa), 'V': (pyunits.V, pyunits.V), 'W': (pyunits.W, pyunits.W), 'dimensionless': (pyunits.dimensionless, pyunits.dimensionless), 'cm': (pyunits.cm, pyunits.m), 'cm^2': (pyunits.cm ** 2, pyunits.m ** 2), 'kmol/m^3': (pyunits.kmol / pyunits.m ** 3, pyunits.kmol / pyunits.m ** 3), 'A': (pyunits.ampere, pyunits.ampere), 'A/m^2': (pyunits.ampere / pyunits.m ** 2, pyunits.ampere / pyunits.m ** 2), 'W/m/K': (pyunits.W / pyunits.m / pyunits.K, pyunits.W / pyunits.m / pyunits.K), 'W/m^2/K': (pyunits.W / pyunits.m ** 2 / pyunits.K, pyunits.W / pyunits.m ** 2 / pyunits.K), 'cm^2/J': (pyunits.cm ** 2 / pyunits.J, pyunits.m ** 2 / pyunits.J), 'eq/L': (pyunits.mol / pyunits.L, pyunits.mol / pyunits.L), 'kWh/kg': (pyunits.kWh / pyunits.kg, pyunits.J / pyunits.kg), 'kWh/m^3': (pyunits.kWh / pyunits.m ** 3, pyunits.J / pyunits.m ** 3), 'kg/m^3': (pyunits.kg / pyunits.m ** 3, pyunits.kg / pyunits.m ** 3), 'kg/s': (pyunits.kg / pyunits.s, pyunits.kg / pyunits.s), 'm': (pyunits.m, pyunits.m), 'm/s': (pyunits.m / pyunits.s, pyunits.m / pyunits.s), 'm/s/Pa': (pyunits.m / pyunits.s / pyunits.Pa, pyunits.m / pyunits.s / pyunits.Pa), 'mW/cm^2': (pyunits.mW / pyunits.cm ** 2, pyunits.W / pyunits.m ** 2), 'm^2': (pyunits.m ** 2, pyunits.m ** 2), 'm^2/s': (pyunits.m ** 2 / pyunits.s, pyunits.m ** 2 / pyunits.s), 'm^3': (pyunits.m ** 3, pyunits.m ** 3), 'mg/L': (pyunits.mg / pyunits.L, pyunits.kg / pyunits.m ** 3), 'mg/L/NTU': (pyunits.mg / pyunits.L, pyunits.kg / pyunits.m ** 3), 'mol/m^3': (pyunits.mol / pyunits.m ** 3, pyunits.mol / pyunits.m ** 3), 'mol/s': (pyunits.mol / pyunits.s, pyunits.mol / pyunits.s), 'ohm*m^2': (pyunits.ohm * pyunits.m ** 2, pyunits.ohm * pyunits.m ** 2), 's': (pyunits.s, pyunits.s), 'min': (pyunits.minute, pyunits.minute), 'g/L': (pyunits.g / pyunits.L, pyunits.g / pyunits.L), 'kg/kg': (pyunits.kg / pyunits.kg, pyunits.kg / pyunits.kg)}
+    """Return ``literal -> (declared unit, storage unit)`` for registry required-fix values.
+
+    One table for the input and the build side (core.fix_units.FIX_UNIT_BOUNDARY_RULE): the action converts the
+    user's number from declared to storage units, the model builder from storage to the variable's native unit.
+    """
+    return required_fix_unit_lookup()
 
 def _converter_supported_required_fix_unit_literals() -> set[str]:
     """Return the unit literals the converter itself can handle.
@@ -673,6 +679,7 @@ def _percent_literal_to_canonical(raw_value: float, target_variable: Optional[st
 def _convert_required_fix_input_value(raw_value: float, units_literal: str, target_variable: Optional[str]=None) -> float:
     """Convert a user-facing required-fix value into the model's canonical units."""
     normalized_units = '' if units_literal is None else units_literal
+    refuse_equivalents(normalized_units, f'required fix {target_variable or ''}'.strip())
     if normalized_units not in _converter_supported_required_fix_unit_literals():
         raise ValueError(f'Unsupported required-fix units literal: {normalized_units}')
     if normalized_units == '-':
@@ -682,7 +689,7 @@ def _convert_required_fix_input_value(raw_value: float, units_literal: str, targ
     if normalized_units in {'NTU', 'kg additive/kg feed'}:
         return raw_value
     from pyomo.environ import units as pyunits
-    from_units, to_units = _required_fix_unit_lookup()[normalized_units]
+    from_units, to_units = conversion_pair(normalized_units, target_variable)
     return pyunits.convert_value(raw_value, from_units=from_units, to_units=to_units)
 _RO_SPEC_ADAPTER = TypeAdapter(ROSpecSet)
 
@@ -811,8 +818,8 @@ def _initialization_playbook_payload(session: FlowsheetSession, builder: Any, mo
     except Exception as exc:
         return {'status': 'unavailable', 'error': f'Could not classify topology initialization playbook: {exc}', 'warnings': []}
 
-def _build_preflight_payload(session_id: str, session: FlowsheetSession, unit_id: Optional[str]=None, *, include_expert: bool=False, model_context: Optional[tuple[Any, Any, Dict[str, Any]]]=None) -> Dict[str, Any]:
-    """Build a live readiness/preflight report for a session."""
+def _build_preflight_payload(session_id: str, session: FlowsheetSession, unit_id: Optional[str]=None, *, include_expert: bool=False, model_context: Optional[tuple[Any, Any, Dict[str, Any]]]=None, model_factory: Optional[Callable[[FlowsheetSession], tuple[Any, Any, Dict[str, Any]]]]=None) -> Dict[str, Any]:
+    """Build a live readiness/preflight report for a session (``model_factory`` replaces ``build_model_context``)."""
     payload: Dict[str, Any] = {'session_id': session_id, 'build_success': False, 'ready_to_solve': False, 'status': 'error', 'issues': [], 'issue_codes': [], 'warnings': [], 'unit_dof': {}, 'engineering_requirements': {}, 'missing_engineering_inputs': {}, 'live_dof_requirements': {}, 'unit_spec_sets': {}, 'applied_engineering_defaults': {}, 'engineering_readiness': False, 'readiness_report': None, 'readiness_stages': [], 'internal_hygiene_summary': _internal_hygiene_summary(), 'unit_ports': {}, 'feed_units_without_state': [], 'minimum_viable_flowsheet': None, 'costing': None, 'certification': _flowsheet_certification(session)}
     if include_expert:
         payload['actual_unfixed_variables'] = {}
@@ -832,7 +839,7 @@ def _build_preflight_payload(session_id: str, session: FlowsheetSession, unit_id
         payload['issues'].extend(minimum_viable['issues'])
     if model_context is None:
         try:
-            builder, model, units = build_model_context(session)
+            builder, model, units = (model_factory or build_model_context)(session)
         except ImportError as exc:
             payload['issues'].append(f'WaterTAP/IDAES not available: {exc}')
             return payload
@@ -1099,33 +1106,90 @@ def get_unit_config_schema(unit_type: str) -> Dict[str, Any]:
     except KeyError:
         return {'error': f'Unknown unit type: {unit_type}'}
     return {'unit_type': unit_type, 'module_path': spec.module_path, 'class_name': spec.class_name, 'config_schema': _build_unit_config_schema(unit_type)}
+PREVIEW_KINETICS_TEMPERATURE_RULE = 'preview_unit_build(preview_feed_temperature_C=) is discovery only and reaches no rating; unstated on a ModifiedASM2d reactor the preview returns status prerequisite_required with missing_prerequisites'
+MODIFIED_ASM2D_PREVIEW_TEMPERATURE_REQUIRED = 'MODIFIED_ASM2D_PREVIEW_TEMPERATURE_REQUIRED'
 
-def preview_unit_build(unit_type: str, property_package: str='SEAWATER', property_package_config: Optional[Dict[str, Any]]=None, config: Optional[Dict[str, Any]]=None, fixed_vars: Optional[Dict[str, float]]=None) -> Dict[str, Any]:
+def _preview_temperature_k(preview_feed_temperature_C: Any) -> tuple[Optional[float], Optional[str]]:
+    """``(kelvin, None)`` for a stated liquid-water temperature, ``(None, None)`` unstated, ``(None, refusal)``."""
+    if preview_feed_temperature_C is None:
+        return (None, None)
+    if isinstance(preview_feed_temperature_C, bool) or not isinstance(preview_feed_temperature_C, (int, float)):
+        return (None, f'preview_feed_temperature_C must be a number in C, not {type(preview_feed_temperature_C).__name__}')
+    value = float(preview_feed_temperature_C)
+    if not math.isfinite(value) or not 0.0 < value < 100.0:
+        return (None, f'preview_feed_temperature_C {value!r} C is not a liquid-water temperature (0 < T < 100 C)')
+    return (value + 273.15, None)
+
+def _modified_asm2d_kinetics_refusal(exc: Optional[BaseException]) -> Optional[ModifiedAsm2dKineticsRefused]:
+    """The ModifiedAsm2dKineticsRefused under a build failure (ModelBuilder.build re-raises it as ModelBuildError)."""
+    seen: Set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, ModifiedAsm2dKineticsRefused):
+            return exc
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return None
+
+def preview_unit_build(unit_type: str, property_package: str='SEAWATER', property_package_config: Optional[Dict[str, Any]]=None, config: Optional[Dict[str, Any]]=None, fixed_vars: Optional[Dict[str, float]]=None, preview_feed_temperature_C: Optional[float]=None) -> Dict[str, Any]:
     """Build an unqualified unit preview; geometry must be explicitly supplied.
 
     fixed_vars names native variables such as crystal_median_length [m]. A
     preview is discovery only; rating still requires the sizing reference.
+    preview_feed_temperature_C: the temperature a ModifiedASM2d reactor's house
+    kinetic set is taken at in this preview only (PREVIEW_KINETICS_TEMPERATURE_RULE);
+    unstated there, the preview returns status "prerequisite_required" with
+    missing_prerequisites naming it.
     """
     try:
         pkg_type = _normalize_property_package(property_package)
     except ValueError as exc:
         return {'error': str(exc)}
+    temperature_k, temperature_refusal = _preview_temperature_k(preview_feed_temperature_C)
+    if temperature_refusal is not None:
+        return {'error': temperature_refusal, 'unit_type': unit_type, 'property_package': property_package}
     try:
         session = FlowsheetSession(config=SessionConfig(session_id='preview', id_strategy='preview', default_property_package=pkg_type, property_package_config=property_package_config or {}))
         normalized_config, _ = _normalize_supported_unit(session, unit_type, config or {})
         session.add_unit('preview_unit', unit_type, normalized_config)
         for variable, value in (fixed_vars or {}).items():
-            session.fix_variable('preview_unit', variable, value)
+            session.fix_variable('preview_unit', variable, value, native=True)
     except Exception as exc:
         payload = _preflight_error_payload('preview', issues=[f'Preview contract failed: {exc}'])
         payload['unit_type'] = unit_type
         payload['property_package'] = property_package
         payload['config_schema'] = _build_unit_config_schema(unit_type)
         return payload
-    payload = _build_preflight_payload('preview', session, unit_id='preview_unit')
+    build_failure: Dict[str, BaseException] = {}
+
+    def _preview_model(preview_session: FlowsheetSession) -> tuple[Any, Any, Dict[str, Any]]:
+        from watertap_engine_mcp.utils.model_builder import ModelBuilder
+        builder = ModelBuilder(preview_session, preview_kinetics_temperature_k=temperature_k)
+        try:
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                model = builder.build()
+        except Exception as exc:
+            build_failure['exc'] = exc
+            raise
+        return (builder, model, builder.get_units())
+    payload = _build_preflight_payload('preview', session, unit_id='preview_unit', model_factory=_preview_model)
     payload['unit_type'] = unit_type
     payload['property_package'] = property_package
     payload['config_schema'] = _build_unit_config_schema(unit_type)
+    kinetics = (session.config.runtime_metadata or {}).get(MODIFIED_ASM2D_KINETICS_KEY) or {}
+    temperature_used = temperature_k is not None and isinstance(kinetics, dict) and str(kinetics.get('temperature_source_clause_ref') or '').startswith('preview context')
+    payload['preview_context'] = {'feed_temperature_C': None if temperature_k is None else round(temperature_k - 273.15, 6), 'used_for': 'modified_asm2d_kinetics' if temperature_used else None, 'discovery_only': True}
+    if temperature_k is not None and (not temperature_used) and payload.get('build_success'):
+        payload['warnings'].append('preview_feed_temperature_C was not used: no ModifiedASM2d reactor of this preview takes its kinetic set from it')
+    refusal = _modified_asm2d_kinetics_refusal(build_failure.get('exc'))
+    if refusal is not None:
+        try:
+            from puran_mcp_support.engineering.house_standards.biological_kinetics import THETA_FIT_RANGE_C
+            minimum_c: Optional[float] = float(THETA_FIT_RANGE_C[0])
+        except Exception:
+            minimum_c = None
+        payload['status'] = 'prerequisite_required'
+        payload['issue_codes'].append(MODIFIED_ASM2D_PREVIEW_TEMPERATURE_REQUIRED)
+        payload['missing_prerequisites'] = [{'code': MODIFIED_ASM2D_PREVIEW_TEMPERATURE_REQUIRED, 'argument': 'preview_feed_temperature_C', 'units': 'C', 'minimum_C': minimum_c, 'stated_C': payload['preview_context']['feed_temperature_C'], 'reason': str(refusal), 'alternative': "state every ModifiedASM2d rate constant in the session's reaction_parameter_fixes (a session route, not a preview argument)", 'rating_route': 'a rating or solve takes the temperature from its feed state and refuses it unstated'}]
     return payload
 
 def set_feed_state(session_id: str, unit_id: str, flow_vol_m3_hr: Optional[float]=None, tds_mg_L: Optional[float]=None, nacl_mg_L: Optional[float]=None, components: Optional[Dict[str, float]]=None, temperature_C: Optional[float]=None, pressure_bar: float=1.0, concentration_units: str='mg/L', concentration_basis: str='mass', component_charges: Optional[Dict[str, int]]=None, electroneutrality_species: Optional[str]=None, phase_mass_flow_kg_s: Optional[Dict[str, float]]=None, component_mass_flow_kg_s: Optional[Dict[str, float]]=None, component_mol_flow_mol_s: Optional[Dict[str, float]]=None, H2O_mass_kg_s: Optional[float]=None, NaCl_mass_kg_s: Optional[float]=None, temperature_K: Optional[float]=None, pressure_Pa: Optional[float]=None) -> Dict[str, Any]:
@@ -1571,14 +1635,46 @@ def get_dof_status(session_id: str) -> Dict[str, Any]:
     session_manager.save(session)
     return redact_public_payload({'session_id': session_id, 'total_dof': total_dof, 'dof_by_unit': dof_by_unit, 'unit_dof': dof_by_unit, 'unfixed_variables': unfixed_vars, 'raw_block_dof': report.get('raw_block_dof'), 'status': report['status'], 'ready_to_solve': total_dof == 0})
 
-def fix_variable(session_id: str, unit_id: str, var_name: str, value: float) -> Dict[str, Any]:
+def _engineering_inputs_to_storage(session: FlowsheetSession, unit_id: str, inputs: Dict[str, Any]) -> Dict[str, Any]:
+    """Seed engineering inputs, stated in declared units, in their storage units (FIX_UNIT_BOUNDARY_RULE input side).
+
+    A key with no engineering-input spec is kept as given (the seed contract validates its own keys).
+    """
+    unit_inst = session.units[unit_id]
+    specs = _effective_engineering_input_specs(unit_inst, get_unit_spec_from_registry(unit_inst.unit_type), session.config.default_property_package, session=session, unit_id=unit_id)
+    stored: Dict[str, Any] = {}
+    for key, raw in inputs.items():
+        input_spec, _, _ = resolve_engineering_input(specs, key)
+        if input_spec is None or isinstance(raw, bool) or (not isinstance(raw, (int, float))):
+            stored[key] = raw
+            continue
+        stored[key] = _convert_required_fix_input_value(raw, input_spec.units, target_variable=input_spec.target_variable)
+    return stored
+
+def _declared_fix_to_storage(session: FlowsheetSession, unit_id: str, var_name: str, value: Any) -> tuple[Any, Optional[str]]:
+    """The input side of core.fix_units.FIX_UNIT_BOUNDARY_RULE for one fix stated in declared units.
+
+    Returns the value in its declared literal's storage unit and that literal (None for an undeclared variable, whose
+    value is stored as given). Every declared-basis writer (fix_variable, build_from_topology's units[].fixed_vars, an
+    evaluation's perturbed fixed_vars on a declared entry) goes through here, so the build converts each value once.
+    """
+    unit_inst = session.units[unit_id]
+    spec = get_unit_spec_from_registry(unit_inst.unit_type)
+    for variable_spec in _effective_required_fixes(unit_inst, spec, session.config.default_property_package, session=session, unit_id=unit_id):
+        if variable_spec.name == var_name:
+            return (_convert_required_fix_input_value(value, variable_spec.units, target_variable=variable_spec.name), variable_spec.units)
+    return (value, None)
+
+def fix_variable(session_id: str, unit_id: str, var_name: str, value: float, native: bool=False) -> Dict[str, Any]:
     """Fix a variable to a specific value.
 
     Args:
         session_id: Session containing the unit
         unit_id: Unit containing the variable
         var_name: Variable name (e.g., "A_comp[0, H2O]")
-        value: Value to fix
+        value: Value to fix, in the registry's declared units for a declared variable (converted at input to
+            storage units and at build to the variable's native unit: core.fix_units.FIX_UNIT_BOUNDARY_RULE)
+        native: the value is already in the Pyomo variable's native unit; it is stored and applied unconverted
 
     Returns:
         Updated fixed variables for the unit
@@ -1595,22 +1691,21 @@ def fix_variable(session_id: str, unit_id: str, var_name: str, value: float) -> 
     unit_inst = session.units.get(unit_id)
     if unit_inst is None:
         return {'error': f"Unit '{unit_id}' not found"}
+    if not isinstance(native, bool):
+        return {'error': f'fix_variable native must be true or false, got {native!r}'}
+    if native:
+        interpreted_units = 'native'
+    if not native:
+        try:
+            interpreted_value, interpreted_units = _declared_fix_to_storage(session, unit_id, var_name, value)
+        except ValueError as exc:
+            return {'error': str(exc)}
     try:
-        spec = get_unit_spec_from_registry(unit_inst.unit_type)
-        for variable_spec in _effective_required_fixes(unit_inst, spec, session.config.default_property_package, session=session, unit_id=unit_id):
-            if variable_spec.name != var_name:
-                continue
-            interpreted_units = variable_spec.units
-            interpreted_value = _convert_required_fix_input_value(value, variable_spec.units, target_variable=variable_spec.name)
-            break
-    except ValueError as exc:
-        return {'error': str(exc)}
-    try:
-        session.fix_variable(unit_id, var_name, interpreted_value)
+        session.fix_variable(unit_id, var_name, interpreted_value, native=native)
     except KeyError as e:
         return {'error': str(e)}
     session_manager.save(session)
-    return {'session_id': session_id, 'unit_id': unit_id, 'input_value': value, 'interpreted_units': interpreted_units, 'fixed': {var_name: interpreted_value}, 'all_fixed_vars': session.units[unit_id].fixed_vars}
+    return {'session_id': session_id, 'unit_id': unit_id, 'input_value': value, 'interpreted_units': interpreted_units, 'fixed': {var_name: interpreted_value}, 'all_fixed_vars': session.units[unit_id].fixed_vars, 'native_fixed_vars': list(session.units[unit_id].native_fixed_vars)}
 
 def unfix_variable(session_id: str, unit_id: str, var_name: str) -> Dict[str, Any]:
     """Unfix a previously fixed variable.
@@ -3029,7 +3124,7 @@ def _apply_template(template_name, session_id=None, template_config=None, name='
         if getattr(getattr(template, 'config', None), 'property_package', None) == PropertyPackageType.MODIFIED_ASM2D and config.get('feed_temperature_K') is None:
             raise ModifiedAsm2dKineticsRefused(f'modified_asm2d_kinetics_refused: {template_name} template_config states no feed_temperature_K, and a ModifiedASM2d template takes its feed temperature and kinetic set from it: state feed_temperature_K (the template default {template.config.feed_temperature_K:g} K is never used; {MODIFIED_ASM2D_ROUTES_RULING_ID} OQ-C188-1/2)')
         if stated_reaction_config is not None and getattr(getattr(template, 'config', None), 'property_package', None) != PropertyPackageType.MODIFIED_ASM2D:
-            raise ReactionConfigRefused(f'reaction_config_refused: {template_name} does not build ModifiedASM2d, and {REACTION_CONFIG_TARGET} states a ModifiedASM2d model-form variant (PUBLIC-RULE-539a5e932413 G3)')
+            raise ReactionConfigRefused(f'reaction_config_refused: {template_name} does not build ModifiedASM2d, and {REACTION_CONFIG_TARGET} states a ModifiedASM2d model-form variant ({REACTION_CONFIG_SESSION_ROUTE_RULING_ID} G3)')
     except KeyError:
         return {'error': f"Unknown template '{template_name}'"}
     except NotImplementedError as exc:
@@ -3064,7 +3159,7 @@ def _apply_template(template_name, session_id=None, template_config=None, name='
             connect_units(session_id=session.config.session_id, source_unit=conn_spec['src_unit'], source_port=conn_spec['src_port'], dest_unit=conn_spec['dest_unit'], dest_port=conn_spec['dest_port'], auto_create_translator=True)
         session = session_manager.load(session.config.session_id)
     for fix in spec.get('dof_fixes', []):
-        session.fix_variable(fix['unit_id'], fix['var_name'], fix['value'])
+        session.fix_variable(fix['unit_id'], fix['var_name'], fix['value'], native=True)
     for scale in spec.get('scaling_factors', []):
         session.set_scaling_factor(scale['unit_id'], scale['var_name'], scale['factor'])
     for feed_unit, feed_state in spec.get('feed_states', {}).items():
@@ -3089,6 +3184,7 @@ def _apply_template(template_name, session_id=None, template_config=None, name='
         session.thermal_couplings = thermal_couplings
     session_manager.save(session)
     return {'analysis_mode': contract['analysis_mode'], 'sizing_reference': contract.get('sizing_reference'), 'template_name': template_name, 'session_id': session.config.session_id, 'property_package': spec['property_package'], 'units': len(spec.get('units', [])), 'connections': len(spec.get('connections', [])), 'dof_fixes': len(spec.get('dof_fixes', [])), 'scaling_factors': len(spec.get('scaling_factors', [])), 'feed_states': len(spec.get('feed_states', {})), 'process_constraints': len(spec.get('process_constraints', [])), 'design_parameters': spec.get('design_parameters', {}), 'initialization_order': spec.get('initialization_order', [])}
+_MVC_TARGET_SPELLINGS: Dict[str, tuple[str, ...]] = {'target_brine_mass_fraction': ('target_brine_mass_fraction',), 'feed_preheat_approach_K': ('feed_preheat_approach_K',), 'heat_transfer_coeff_W_m2K': ('heat_transfer_coeff_W_m2K', 'evaporator_U_W_m2K', 'overall_heat_transfer_coeff_W_m2K', 'U_W_m2K'), 'brine_outlet_temp_K': ('brine_outlet_temp_K', 'evaporator_brine_outlet_temp_K', 'brine_temperature_K'), 'pressure_ratio': ('pressure_ratio', 'compressor_pressure_ratio', 'compressor_ratio'), 'compressor_efficiency': ('compressor_efficiency', 'compressor_isentropic_efficiency')}
 
 def _universal_target_float(targets: Dict[str, Any], *keys: str) -> float | None:
     """Return the first numeric design target matching a known key spelling."""
@@ -3123,6 +3219,8 @@ def _universal_recycle_target(targets: Dict[str, Any], ratio_name: str) -> float
         search.update(nested)
     if ratio_name == 'ras':
         return _universal_target_float(search, 'ras', 'ras_q_over_qin', 'target_ras_recycle_ratio', 'ras_recycle_ratio', 'return_sludge_recycle_ratio', 'return_activated_sludge_recycle_ratio')
+    if ratio_name == 'anaerobic':
+        return _universal_target_float(search, *UCT_ANAEROBIC_RECYCLE_KEYS)
     return _universal_target_float(search, 'mlr', 'mlr_q_over_qin', 'target_mlr_recycle_ratio', 'mlr_recycle_ratio', 'mixed_liquor_recycle_ratio', 'internal_recycle_ratio')
 
 def _universal_geometry_input(targets, *keys):
@@ -3250,10 +3348,13 @@ def _universal_modified_asm2d_feed_conc(*, basis: Any, fractionation: Any, desig
     nh4 = float(getattr(basis, 'NH4_N', 0.0) or 0.0)
     alkalinity = float(getattr(basis, 'alkalinity', 0.0) or 0.0)
     po4 = float(getattr(basis, 'PO4_P', 0.0) or 0.0)
+    x_i_fraction = _universal_target_float(design_targets, 'modified_asm2d_particulate_inert_fraction', 'particulate_inert_fraction', 'x_i_particulate_fraction')
+    vss = getattr(basis, 'VSS', None)
+    bod5 = getattr(basis, 'BOD5', None)
+    partition = None
     part_cod = max(tss * MODIFIED_ASM2D_COD_TO_VSS, 0.0)
     if cod > 0:
         part_cod = min(part_cod, 0.9 * cod)
-    x_i_fraction = _universal_target_float(design_targets, 'modified_asm2d_particulate_inert_fraction', 'particulate_inert_fraction', 'x_i_particulate_fraction')
     if x_i_fraction is None:
         x_i_fraction = 0.26
     x_i_fraction = min(max(float(x_i_fraction), 0.0), 1.0)
@@ -3262,7 +3363,7 @@ def _universal_modified_asm2d_feed_conc(*, basis: Any, fractionation: Any, desig
     soluble_cod = max(cod - part_cod, 1e-06)
     s_i = _universal_target_float(design_targets, 'S_I_mg_L', 's_i_mg_l', 'soluble_inert_cod_mg_l', 'soluble_inert_COD_mg_L')
     if s_i is None:
-        s_i = float(asm_state.get('S_I', 0.0) or 0.0) * 1000.0
+        s_i = partition.s_i_mg_l if partition is not None else float(asm_state.get('S_I', 0.0) or 0.0) * 1000.0
     s_i = min(max(s_i, 0.0), soluble_cod * 0.95)
     biodegradable_soluble_cod = max(soluble_cod - s_i, 1e-06)
     s_a_fraction = _universal_target_float(design_targets, 'S_A_fraction_of_biodegradable_soluble_cod', 's_a_fraction', 'vfa_fraction')
@@ -3291,8 +3392,26 @@ def _universal_modified_asm2d_feed_conc(*, basis: Any, fractionation: Any, desig
     if mu_aut is not None:
         reaction_fixes.setdefault('mu_AUT', mu_aut)
     reaction_fixes, kinetics = _modified_asm2d_template_kinetics(basis=basis, design_targets=design_targets, reaction_fixes=reaction_fixes)
-    basis_payload = {'source': 'bulk_cod_tss_tkn_nh4', 'COD_mg_L': cod, 'TSS_mg_L': tss, 'TKN_mg_L': tkn, 'NH4_N_mg_L': nh4, 'particulate_COD_mg_L': part_cod, 'S_I_mg_L': s_i, 'S_F_mg_L': s_f, 'S_A_mg_L': s_a, 'X_I_mg_L': x_i, 'X_S_mg_L': x_s, 'i_N_bio': i_n_bio, MODIFIED_ASM2D_KINETICS_KEY: kinetics}
+    basis_payload = {'source': 'house_vss_partition' if partition is not None else 'bulk_cod_tss_tkn_nh4', **({'solids_partition': {**partition.as_record(), 'VSS_basis': dict(getattr(basis, 'characteristic_basis', {}) or {}).get('VSS'), 'BOD5_basis': getattr(basis, 'bod5_basis', None), 'x_i_fraction_stated': x_i_fraction}} if partition is not None else {}), 'COD_mg_L': cod, 'TSS_mg_L': tss, 'TKN_mg_L': tkn, 'NH4_N_mg_L': nh4, 'particulate_COD_mg_L': part_cod, 'S_I_mg_L': s_i, 'S_F_mg_L': s_f, 'S_A_mg_L': s_a, 'X_I_mg_L': x_i, 'X_S_mg_L': x_s, 'i_N_bio': i_n_bio, MODIFIED_ASM2D_KINETICS_KEY: kinetics}
     return (feed, property_fixes, reaction_fixes, basis_payload)
+INFLUENT_ISS_KEY = '_influent_iss'
+TSS_AGGREGATE_RULE_REF = 'watertap_engine_mcp.utils.solids_aggregate.TSS_AGGREGATE_RULE'
+
+def _influent_iss(*, basis: Any, feed_basis: Mapping[str, Any], design_targets: Mapping[str, Any]) -> Dict[str, Any]:
+    """The influent ISS (mg/L) and its basis for the TSS aggregate (TSS_AGGREGATE_RULE): a stated influent_iss_mg_L,
+    else the house partition's TSS - VSS (VSS_PARTITION_RULE), else the basis's TSS - VSS under an explicit feed
+    vector. ModifiedASM2d's organic particulates carry no ash, so all of TSS - VSS is inorganic here."""
+    stated = _universal_target_float(design_targets, 'influent_iss_mg_L', 'influent_iss_mg_l')
+    if stated is not None:
+        return {'mg_L': max(float(stated), 0.0), 'basis': 'stated influent_iss_mg_L'}
+    vss_basis = dict(getattr(basis, 'characteristic_basis', {}) or {}).get('VSS')
+    partition = feed_basis.get('solids_partition')
+    if isinstance(partition, Mapping):
+        return {'mg_L': float(partition['ISS_mg_L']), 'basis': f'house partition TSS - VSS (VSS {vss_basis})'}
+    tss, vss = (getattr(basis, 'TSS', None), getattr(basis, 'VSS', None))
+    if tss is not None and vss is not None:
+        return {'mg_L': max(float(tss) - float(vss), 0.0), 'basis': f'influent basis TSS - VSS under {feed_basis.get('source')} (VSS {vss_basis})'}
+    return {'mg_L': None, 'basis': 'no influent TSS/VSS: the influent ISS is not carried'}
 
 def _universal_template_config(*, engine_template_name: str, basis: Any, fractionation: Any, design_targets: Dict[str, Any], _inverse_design: bool=False) -> Dict[str, Any]:
     """Translate supplied specifications; never infer equipment geometry."""
@@ -3301,7 +3420,7 @@ def _universal_template_config(*, engine_template_name: str, basis: Any, fractio
     def checked(config):
         config.update({key: deepcopy(design_targets[key]) for key in EVIDENCE_KEYS if key in design_targets})
         if not _inverse_design:
-            if engine_template_name in NATIVE_MBR_RATING_TEMPLATES and config.get('combined_mbr_recycle') and (_universal_target_float(design_targets, 'waste_flow_m3_d', 'qwas_m3d', 'Qwas_m3d', 'was_flow_m3_d') is not None) and (not config.get('aerobic_stage_volumes_m3')):
+            if (engine_template_name in NATIVE_MBR_RATING_TEMPLATES and config.get('combined_mbr_recycle') or (engine_template_name in TWO_RETURN_RATING_TEMPLATES and config.get('property_package') == PropertyPackageType.MODIFIED_ASM2D)) and _universal_target_float(design_targets, 'waste_flow_m3_d', 'qwas_m3d', 'Qwas_m3d', 'was_flow_m3_d') is not None and (not config.get('aerobic_stage_volumes_m3')):
                 raise RatingGeometryError(f'{engine_template_name}: stage (b) must supply aerobic_stage_volumes_m3 [m3] for each CSTR_Injection; a total volume or stage count does not specify its distribution.')
             template_geometry(engine_template_name, config)
         return config
@@ -3317,6 +3436,8 @@ def _universal_template_config(*, engine_template_name: str, basis: Any, fractio
         config = {'property_package': property_package, 'feed_flow_m3_per_day': float(basis.flow_m3_d), 'feed_temperature_K': float(basis.temperature_K), 'alkalinity_mol_per_m3': float(basis.alkalinity_mol_per_m3), 'feed_conc_kg_m3': feed_conc, 'property_parameter_fixes': parameter_fixes, 'reaction_parameter_fixes': reaction_fixes, 'combined_mbr_recycle': engine_template_name in NATIVE_MBR_RATING_TEMPLATES and (property_package == PropertyPackageType.MODIFIED_ASM2D or bool((design_targets or {}).get('combined_mbr_recycle'))), 'anoxic_volume_m3': _universal_reactor_volume(design_targets, 'Anoxic'), 'aerobic_volume_m3': _universal_reactor_volume(design_targets, 'Aerobic'), 'post_anoxic_volume_m3': _universal_reactor_volume(design_targets, 'PostAnoxic') if include_post else 0.0, 'target_srt_days': _universal_target_float(design_targets, 'target_srt_days', 'srt_days', 'srt_d', 'srt'), 'target_mlss_mg_l': _universal_target_float(design_targets, 'target_mlss_mg_l', 'target_mlss', 'mlss_mg_l', 'mlss'), 'ras_recycle_ratio': _universal_recycle_target(design_targets, 'ras'), 'mlr_recycle_ratio': _universal_recycle_target(design_targets, 'mlr')}
         if feed_basis.get(MODIFIED_ASM2D_KINETICS_KEY) is not None:
             config[MODIFIED_ASM2D_KINETICS_KEY] = feed_basis[MODIFIED_ASM2D_KINETICS_KEY]
+        if property_package == PropertyPackageType.MODIFIED_ASM2D:
+            config[INFLUENT_ISS_KEY] = _influent_iss(basis=basis, feed_basis=feed_basis, design_targets=design_targets)
         kla = _universal_target_float(design_targets, 'aerobic_kla_per_hr', 'kla_per_hr', 'kla')
         if kla is not None:
             config['aerobic_kla_per_hr'] = kla
@@ -3340,12 +3461,28 @@ def _universal_template_config(*, engine_template_name: str, basis: Any, fractio
             config['target_residual_alkalinity_mg_caco3_l'] = alkalinity_target_mg_caco3
         if 'post_anoxic_volume_m3' in design_targets and include_post:
             config['post_anoxic_volume_m3'] = design_targets['post_anoxic_volume_m3']
+        reaeration_volume = _stated_reaeration_volume(_universal_reactor_volume(design_targets, REAERATION_UNIT))
+        if reaeration_volume is not None:
+            if not include_post:
+                raise RatingGeometryError(f'{engine_template_name}: a re-aeration zone follows a post-anoxic zone and this train has none; reaeration_volume_m3 {reaeration_volume!r} would be dropped ({POST_ANOXIC_REAERATION_RULE})')
+            config['reaeration_volume_m3'] = reaeration_volume
         if 'reactor_volumes_fixed' in design_targets:
             config['reactor_volumes_fixed'] = design_targets['reactor_volumes_fixed']
         if 'aerobic_stage_volumes_m3' in design_targets:
             config['aerobic_stage_volumes_m3'] = design_targets['aerobic_stage_volumes_m3']
         if 'aerobic_only' in design_targets:
             raise RatingGeometryError(f"{engine_template_name}: aerobic_only is not a design target; the aerobic-only MBR (no anoxic zone) is its own template, topology_template='asm2d_mbr_aerobic'")
+        anaerobic_volume = _universal_reactor_volume(design_targets, 'Anaerobic')
+        deoxygenation_volume = _universal_reactor_volume(design_targets, UCT_DEOXYGENATION_UNIT)
+        anaerobic_recycle = _universal_recycle_target(design_targets, 'anaerobic')
+        if engine_template_name == UCT_MBR_TEMPLATE:
+            config['anaerobic_volume_m3'] = anaerobic_volume
+            config['deoxygenation_volume_m3'] = deoxygenation_volume
+            config['anaerobic_recycle_ratio'] = anaerobic_recycle
+            if config['mlr_recycle_ratio'] is not None and design_targets.get('process_balance_native_export') is True:
+                raise RatingGeometryError(f"{engine_template_name}: the walk's UCT group has no oxic -> anoxic mixed-liquor recycle (the s-return from the membrane tank is its nitrate return); a stated MLR {config['mlr_recycle_ratio']!r} would be dropped (UCT_MBR_RULE, {UCT_RECYCLE_OPTIONS_RULE})")
+        elif anaerobic_volume is not None or deoxygenation_volume is not None or anaerobic_recycle is not None:
+            raise RatingGeometryError(f"{engine_template_name}: an anaerobic zone, its r-return or a de-oxygenation zone is stated (reactor_volumes_m3 Anaerobic / Deoxygenation, recycle_ratios anaerobic) and this template has none; it would be dropped. An A2O + MBR with UCT-type returns rates on topology_template='{UCT_MBR_TEMPLATE}'")
         return checked(config)
     if engine_template_name.startswith('adm1'):
         from watertap_engine_mcp.templates.adm1 import ADM1DigestionConfig, DEFAULT_ADM1_FEED_CONC_KG_M3
@@ -3380,7 +3517,7 @@ def _universal_template_config(*, engine_template_name: str, basis: Any, fractio
         headspace = _universal_target_float(design_targets, 'headspace_pressure_Pa', 'headspace_pressure_pa')
         if headspace is not None:
             config['headspace_pressure_Pa'] = headspace
-        if engine_template_name == 'adm1_cstr' and (design_targets or {}).get('sulfur_iron') is not None:
+        if engine_template_name in ('adm1_cstr', 'adm1_cstr_retained') and (design_targets or {}).get('sulfur_iron') is not None:
             config['sulfur_iron'] = bool(design_targets['sulfur_iron'])
         if (design_targets or {}).get('organic_sulfur') is not None:
             config['organic_sulfur'] = bool(design_targets['organic_sulfur'])
@@ -3396,6 +3533,13 @@ def _universal_template_config(*, engine_template_name: str, basis: Any, fractio
             srt = _universal_geometry_input(design_targets, 'target_srt_days')
             if srt is not None:
                 config['target_srt_days'] = srt
+        if engine_template_name == 'adm1_cstr_retained':
+            for field in ('recycle_ratio', 'particulate_passage', 'waste_flow_m3_per_day'):
+                stated = (design_targets or {}).get(field)
+                if stated is not None:
+                    config[field] = stated
+            if (design_targets or {}).get('target_srt_days') is not None:
+                raise RatingGeometryError("adm1_cstr_retained: target_srt_days is not a design target; the low-rate digester's SRT is reported from its stated recycle, passage and excess-sludge flow (RETAINED_SRT_RULE)")
         if engine_template_name == 'adm1_two_stage':
             acid_volume_liquid = _universal_geometry_input(design_targets, 'acid_volume_liquid_m3', 'acidogenic_volume_liquid_m3', 'acid_reactor_volume_m3')
             if acid_volume_liquid is not None:
@@ -3519,24 +3663,24 @@ def _universal_template_config(*, engine_template_name: str, basis: Any, fractio
         if evaporator_area is not None:
             config['evaporator_area_m2'] = evaporator_area
         if engine_template_name == 'mvc_evaporator':
-            endpoint = _universal_target_float(design_targets, 'target_brine_mass_fraction')
+            endpoint = _universal_target_float(design_targets, *_MVC_TARGET_SPELLINGS['target_brine_mass_fraction'])
             if endpoint is not None:
                 if evaporator_area is not None and _inverse_design:
                     raise ValueError('Specify either evaporator area for rating or target brine mass fraction for design')
                 config['target_brine_mass_fraction'] = endpoint
-            approach = _universal_target_float(design_targets, 'feed_preheat_approach_K')
+            approach = _universal_target_float(design_targets, *_MVC_TARGET_SPELLINGS['feed_preheat_approach_K'])
             if approach is not None:
                 config['feed_preheat_approach_K'] = approach
-        heat_transfer_coeff = _universal_target_float(design_targets, 'heat_transfer_coeff_W_m2K', 'evaporator_U_W_m2K', 'overall_heat_transfer_coeff_W_m2K', 'U_W_m2K')
+        heat_transfer_coeff = _universal_target_float(design_targets, *_MVC_TARGET_SPELLINGS['heat_transfer_coeff_W_m2K'])
         if heat_transfer_coeff is not None:
             config['heat_transfer_coeff_W_m2K'] = float(heat_transfer_coeff)
-        brine_outlet_temp = _universal_target_float(design_targets, 'brine_outlet_temp_K', 'evaporator_brine_outlet_temp_K', 'brine_temperature_K')
+        brine_outlet_temp = _universal_target_float(design_targets, *_MVC_TARGET_SPELLINGS['brine_outlet_temp_K'])
         if brine_outlet_temp is not None:
             config['brine_outlet_temp_K'] = float(brine_outlet_temp)
-        pressure_ratio = _universal_target_float(design_targets, 'pressure_ratio', 'compressor_pressure_ratio', 'compressor_ratio')
+        pressure_ratio = _universal_target_float(design_targets, *_MVC_TARGET_SPELLINGS['pressure_ratio'])
         if pressure_ratio is not None:
             config['pressure_ratio'] = float(pressure_ratio)
-        compressor_efficiency = _universal_target_float(design_targets, 'compressor_efficiency', 'compressor_isentropic_efficiency')
+        compressor_efficiency = _universal_target_float(design_targets, *_MVC_TARGET_SPELLINGS['compressor_efficiency'])
         if compressor_efficiency is not None:
             config['compressor_efficiency'] = float(compressor_efficiency)
         if engine_template_name == 'mvc_crystallizer':
@@ -3553,7 +3697,270 @@ def _universal_template_config(*, engine_template_name: str, basis: Any, fractio
     return checked({})
 PLANT_STATE_START = 'plant_state'
 CONSTANT_START = 'constant'
-NATIVE_MBR_RATING_TEMPLATES = ('asm2d_mbr', 'asm2d_mbr_aerobic')
+NEIGHBOUR_WARM_START = 'neighbour_warm_start'
+DIRECT_RATING_WARM_START: 'contextvars.ContextVar[Dict[str, Any] | None]' = contextvars.ContextVar('direct_rating_warm_start', default=None)
+DIRECT_RATING_SOLVED_OBSERVER_RULE = 'actions.DIRECT_RATING_SOLVED_OBSERVER: opt-in, read-only; each optimal direct rating calls it once with (model, {reactor name: unit} in flow order, result) after its result is read; every variable value is restored after it and its exception never reaches the rating; unset, nothing runs and no number moves'
+DIRECT_RATING_SOLVED_OBSERVER: 'contextvars.ContextVar[Any]' = contextvars.ContextVar('direct_rating_solved_observer', default=None)
+
+def _observe_direct_rating(model: Any, reactors: List[Any], result: Any) -> None:
+    """`DIRECT_RATING_SOLVED_OBSERVER_RULE`: the observer, where one is set, on the solved model; its values restored
+    after it and its failure logged, never raised."""
+    observer = DIRECT_RATING_SOLVED_OBSERVER.get()
+    if observer is None:
+        return
+    import pyomo.environ as pyo
+    held = [(var, var.value, var.fixed) for var in model.component_data_objects(pyo.Var, descend_into=True)]
+    try:
+        observer(model, {unit.local_name: unit for unit in reactors}, result)
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning('direct rating observer failed (%s): %s', DIRECT_RATING_SOLVED_OBSERVER_RULE, exc)
+    finally:
+        for var, value, fixed in held:
+            if var.value != value:
+                var.set_value(value, skip_validation=True)
+            if var.fixed != fixed:
+                var.fix() if fixed else var.unfix()
+
+def _neighbour_warm_structure(model: Any, *, engine_template: str, aerobic_stages: int) -> Dict[str, Any]:
+    """NEIGHBOUR_WARM_START: a direct rating's flowsheet structure, stated: the engine template, the aerobic stage count,
+    the blocks (units and expanded arcs) and the arcs directly under ``model.fs``; two builds share a structure only
+    where all four are equal."""
+    import pyomo.environ as pyo
+    from pyomo.network import Arc
+    return {'engine_template': str(engine_template), 'aerobic_stages': int(aerobic_stages), 'units': sorted((block.local_name for block in model.fs.component_objects(pyo.Block, descend_into=False))), 'arcs': sorted((arc.local_name for arc in model.fs.component_objects(Arc, descend_into=False)))}
+
+def _neighbour_warm_state(model: Any, structure: Dict[str, Any], names: Any) -> Dict[str, Any]:
+    """NEIGHBOUR_WARM_START: a solved model's state: its stated structure and the solved value of every variable its
+    fresh build held (``names``; None where it holds no value, a variable no active row reads), so a later fresh build
+    is compared with this one's fresh build whatever the solve added."""
+    import pyomo.environ as pyo
+    return {'structure': structure, 'values': {var.name: float(var.value) if var.value is not None else None for var in model.component_data_objects(pyo.Var, descend_into=True) if var.name in names}}
+
+def _neighbour_warm_snapshot(model: Any, holder: Dict[str, Any], structure: Dict[str, Any]) -> Tuple[str | None, Dict[str, Any] | None, int]:
+    """NEIGHBOUR_WARM_START: the first candidate (newest first) of the same stated structure whose variables are
+    exactly this model's (a superset is another flowsheet) and whose value on every free variable is finite or unset
+    (None); returns (label, values, free variable count), or (None, None, count) where no candidate qualifies."""
+    import pyomo.environ as pyo
+    variables = [var for var in model.component_data_objects(pyo.Var, descend_into=True)]
+    names = {var.name for var in variables}
+    free = [var.name for var in variables if not var.fixed]
+    for label, state in holder.get('candidates') or ():
+        if not isinstance(state, dict) or state.get('structure') != structure:
+            continue
+        values = state.get('values')
+        if not isinstance(values, dict) or set(values) != names:
+            continue
+        if all((values[name] is None or (not isinstance(values[name], bool) and isinstance(values[name], (int, float)) and math.isfinite(values[name])) for name in free)):
+            return (str(label), values, len(free))
+    return (None, None, len(free))
+UCT_MBR_TEMPLATE = 'asm2d_uct_mbr'
+NATIVE_MBR_RATING_TEMPLATES = ('asm2d_mbr', 'asm2d_mbr_aerobic', UCT_MBR_TEMPLATE)
+DIRECT_CLARIFIER_POST_RATING_RULE = 'asm2d_mle / asm2d_mle_post / asm2d_mbr_post rate on the direct fixed-volume ModifiedASM2d path at a stated WAS flow, RAS and MLR: MLR from the last aerobic stage to the anoxic inlet, a post-anoxic CSTR before the separator, a clarifier underflow of RAS + WAS with one particulate escape held by the stated effluent TSS (PROPOSED basis, owner OQ1) (actions.DIRECT_CLARIFIER_POST_RATING_RULE)'
+CLARIFIER_RATING_TEMPLATES = ('asm2d_mle', 'asm2d_mle_post')
+TWO_RETURN_RATING_TEMPLATES = ('asm2d_mle', 'asm2d_mle_post', 'asm2d_mbr_post')
+POST_ANOXIC_RATING_TEMPLATES = ('asm2d_mle_post', 'asm2d_mbr_post')
+DIRECT_FIXED_VOLUME_RATING_TEMPLATES = (*NATIVE_MBR_RATING_TEMPLATES, *TWO_RETURN_RATING_TEMPLATES)
+CLARIFIER_EFFLUENT_TSS_KEYS = ('effluent_tss_mg_l', 'clarifier_effluent_tss_mg_l', 'ess_mg_l')
+POST_ANOXIC_UNIT = 'PostAnoxic'
+REAERATION_UNIT = 'Reaeration'
+
+def _stated_reaeration_volume(value: Any) -> Any:
+    """The stated re-aeration volume as the rating reads it: None where absent or a numeric zero (no zone, routed
+    exactly as an absent one); anything else as stated, for the geometry check to bind or refuse by name."""
+    if value is None:
+        return None
+    if not isinstance(value, bool) and isinstance(value, (int, float)) and (value == 0):
+        return None
+    return value
+
+def _mlr_split_fraction(*, upstream_flow_m3_d: float, inflow_m3_d: float, ras_ratio: float, mlr_ratio: float) -> float:
+    """The MLR split's recycle fraction that returns ``mlr_ratio`` x the group's whole liquid inflow: the split sees
+    the flow that entered UPSTREAM of it (the feed, without a side feed dosed after it) plus the RAS and the MLR, both
+    on the whole inflow (POST_ANOXIC_REAERATION_RULE; a post-anoxic dose enters after the split)."""
+    values = (upstream_flow_m3_d, inflow_m3_d, ras_ratio, mlr_ratio)
+    if any((isinstance(v, bool) or not isinstance(v, (int, float)) or (not math.isfinite(v)) for v in values)):
+        raise ValueError(f'_mlr_split_fraction: finite numbers required; got {values!r}')
+    if upstream_flow_m3_d <= 0 or inflow_m3_d < upstream_flow_m3_d or ras_ratio < 0 or (mlr_ratio < 0):
+        raise ValueError(f'_mlr_split_fraction: upstream flow positive and not above the inflow, ratios non-negative; got {values!r}')
+    mlr_flow = mlr_ratio * inflow_m3_d
+    return mlr_flow / (upstream_flow_m3_d + ras_ratio * inflow_m3_d + mlr_flow)
+MBR_POST_NATIVE_TEMPLATE = 'asm2d_mbr_post'
+MBR_POST_NATIVE_TARGETS = ('process_balance_native_export', 'non_ebpr_pools_pinned', 'ebpr_steady_state_on_invasion', 'membrane_tank_reactor', 'anoxic_reactor_oxygen')
+MBR_POST_NATIVE_EXPORT_RULE = 'asm2d_mbr_post carries the native export, the pinned PAO pools, the PAO invasion test, the EBPR route, a reacting membrane tank and an aerated anoxic zone on its two returns (actions.MBR_POST_NATIVE_EXPORT_RULE); the clarifier trains refuse them'
+POST_ANOXIC_REAERATION_RULE = "a post-anoxic train (asm2d_mle_post / asm2d_mbr_post) builds a re-aeration CSTR_Injection after its post-anoxic zone at a stated, bound stage-(b) volume, held at the train's DO set point; absent or zero, none; a carbon dose into the post-anoxic zone is a side feed of role post_anoxic (actions.POST_ANOXIC_REAERATION_RULE)"
+CLARIFIER_HELD_TSS_FIELD = 'TSS_held_particulate_cod_basis_mg_L'
+DIRECT_TWO_RETURN_UNBUILT_DUTIES = ('target_effluent_tp_mg_l', 'target_residual_alkalinity_mol_per_m3', 'target_residual_alkalinity_mg_caco3_l')
+RAS_RETURN_TARGET = 'ras_return_target'
+RAS_RETURN_TARGETS = ('pre_anoxic', 'aerobic')
+RAS_MIXER_UNIT = 'RASMixer'
+MBR_RETURN_TO_AERATION_RULE = 'asm2d_mbr_post routes its membrane-tank return to the zone design_targets.ras_return_target states: pre_anoxic (unstated: the train as it always was) or aerobic (a mixer before the first aerobic stage; the MLR alone feeds the pre-anoxic zone); any other value or template is refused by name; both returns are reported as solved (actions.MBR_RETURN_TO_AERATION_RULE, owner ruling 2026-12-06, a project ruling held in its project repo)'
+
+def _ras_return_target(design_targets: Dict[str, Any], engine_template_name: str) -> str:
+    """`MBR_RETURN_TO_AERATION_RULE`: the zone the membrane-tank return enters, "pre_anoxic" where nothing is stated;
+    a value outside `RAS_RETURN_TARGETS`, or one stated on a template other than asm2d_mbr_post, refused by name."""
+    value = design_targets.get(RAS_RETURN_TARGET)
+    if value is None:
+        return 'pre_anoxic'
+    if value not in RAS_RETURN_TARGETS:
+        raise ValueError(f'{RAS_RETURN_TARGET} {value!r} is not a zone the membrane-tank return can enter: one of {list(RAS_RETURN_TARGETS)} ({MBR_RETURN_TO_AERATION_RULE})')
+    if engine_template_name not in (MBR_POST_NATIVE_TEMPLATE, UCT_MBR_TEMPLATE):
+        raise ValueError(f'{RAS_RETURN_TARGET} {value!r} is stated on {engine_template_name}; only {MBR_POST_NATIVE_TEMPLATE} and {UCT_MBR_TEMPLATE} (UCT_RECYCLE_OPTIONS_RULE) route their membrane-tank return by it, and it would be dropped ({MBR_RETURN_TO_AERATION_RULE})')
+    return value
+
+def _ras_return_target_not_routed(design_targets: Dict[str, Any], template_name: str, started: float):
+    """`MBR_RETURN_TO_AERATION_RULE`: the refusal of a stated ras_return_target on a route that returns before the
+    direct rating (an anaerobic-digestion dispatch: it has no membrane-tank return and would drop it); None where
+    nothing is stated. Checked before every early dispatch, so no route answers with the target ignored."""
+    if design_targets.get(RAS_RETURN_TARGET) is None:
+        return None
+    report = _universal_infeasibility_report(model_family='universal', solver_status='not_started', termination_condition='ras_return_target_not_routed', message=f'{RAS_RETURN_TARGET} {design_targets.get(RAS_RETURN_TARGET)!r} is stated on {template_name}, which routes no membrane-tank return and would drop it; it is routed on the direct ModifiedASM2d rating of {MBR_POST_NATIVE_TEMPLATE} only ({MBR_RETURN_TO_AERATION_RULE}).', remediation=[f"State {RAS_RETURN_TARGET} only on {MBR_POST_NATIVE_TEMPLATE}'s direct rating."], diagnostic_basis={'topology_template': template_name})
+    return _universal_empty_result(status='infeasible_structured', solve_seconds=time.monotonic() - started, diagnostics={'template': template_name, 'direct_rating_path': 'not_taken'}, report=report)
+CLARIFIER_TSS_DIRECT_ONLY_RULE = 'a stated clarifier effluent TSS is held on the direct fixed-volume ModifiedASM2d rating only (a stated waste_flow_m3_d, or a waste_flow_hold for an SRT target); off it the request is refused by name (actions.CLARIFIER_TSS_DIRECT_ONLY_RULE)'
+UCT_MBR_RULE = "asm2d_uct_mbr: anaerobic -> anoxic -> aerobic stages -> (reacting membrane tank) -> membrane split; s-return (retentate less WAS, through an optional unaerated de-oxygenation zone) to the anoxic inlet, r-return from the anoxic outlet to the anaerobic inlet; both ratios on the group's whole liquid inflow (owner direction 2026-11-25)"
+UCT_ANAEROBIC_RECYCLE_DEFAULT = 1.0
+UCT_NATIVE_EXPORT_RULE = 'asm2d_uct_mbr carries the native export, the pinned PAO pools, the PAO invasion test, the EBPR route and an aerated anoxic zone on its two returns (actions.UCT_NATIVE_EXPORT_RULE); its PAO-branch reseed runs unpinned only; side feeds are refused'
+UCT_EBPR_START_TARGET = 'uct_ebpr_start'
+UCT_EBPR_STARTS = ('walk_route', 'pinned', 'pool_estimate')
+UCT_DIRECT_WALK_ROUTE_RULE = "actions.UCT_DIRECT_WALK_ROUTE_RULE: an asm2d_uct_mbr rating that is not the native export reaches its PAO state by the walk's route (pinned zero-PAO solve, PAO invasion test, EBPR route or fed-pool washout, else the pinned solution), its stability with the pool balances on diagnostics.uct_ebpr_stability; uct_ebpr_start states pinned or pool_estimate (a study) instead"
+
+def _uct_ebpr_start(design_targets: Dict[str, Any], *, uct: bool, native_export: bool) -> str | None:
+    """UCT_DIRECT_WALK_ROUTE_RULE: the start a direct UCT rating reaches its PAO state from (None: not this path's to
+    choose, the native export carrying the walk's own pin and route). Refused by name: a start stated off the UCT's
+    direct rating, or one not in UCT_EBPR_STARTS."""
+    stated = design_targets.get(UCT_EBPR_START_TARGET)
+    if not uct or native_export:
+        if stated is not None:
+            raise ValueError(f'{UCT_EBPR_START_TARGET} is stated only on an {UCT_MBR_TEMPLATE} rating that is not the native export (the walk states its own pin and route); got {stated!r} ({UCT_DIRECT_WALK_ROUTE_RULE})')
+        return None
+    if stated is None:
+        return 'walk_route'
+    if not isinstance(stated, str) or stated not in UCT_EBPR_STARTS:
+        raise ValueError(f'{UCT_EBPR_START_TARGET} is one of {list(UCT_EBPR_STARTS)}; got {stated!r} ({UCT_DIRECT_WALK_ROUTE_RULE})')
+    return stated
+
+def _uct_direct_route_records(start: str, invasion: Dict[str, Any] | None, ebpr: Dict[str, Any] | None, *, screen_held: bool=False) -> Tuple[Dict[str, Any] | None, Dict[str, Any]]:
+    """UCT_DIRECT_WALK_ROUTE_RULE: (diagnostics.uct_ebpr_stability, diagnostics.uct_ebpr_start) of a direct UCT rating
+    reached by the walk's route or held pinned. ``invasion``: the pin's PAO invasion record; ``ebpr``: the route's
+    record (None where the route did not run); ``screen_held``: the PAO temperature screen holds EBPR as no design
+    basis, so the route was not asked (UCT_DIRECT_ADMISSION_RULE). The stability is None only where the answer is a
+    zero-PAO state."""
+    invasion = invasion or {}
+    route = {'rule': UCT_DIRECT_WALK_ROUTE_RULE, 'start': start, 'invasion': {key: invasion.get(key) for key in ('invasive', 'invasion_rate_per_d', 'invasion_rate_basis', 'unanswered') if key in invasion}}
+    if start == 'pinned':
+        return (None, {**route, 'state': 'pinned_non_ebpr'})
+    if screen_held and ebpr is None:
+        return (None, {**route, 'state': 'pinned_non_ebpr', 'held_by_pao_screen': True})
+    if ebpr is None:
+        if invasion.get('invasive') is False:
+            return (None, {**route, 'state': 'pinned_non_ebpr'})
+        reason = f"the PAO invasion test at the pinned solution has no answer ({invasion.get('unanswered') or 'no invasion record'}), so the walk's route names no state"
+        return ({'verdict': None, 'unanswered': reason}, {**route, 'state': None})
+    state = ebpr.get('state')
+    route['state'] = state
+    if ebpr.get('refused'):
+        return ({'verdict': None, 'unanswered': f'the EBPR route refused: {ebpr['refused']}'}, route)
+    stability = ebpr.get('stability')
+    if not isinstance(stability, dict):
+        return ({'verdict': None, 'unanswered': f'the EBPR route reached no stability record (seeded solve {ebpr.get('seeded_solve')!r}, polish {ebpr.get('polish')!r})'}, route)
+    record = {key: stability.get(key) for key in ('verdict', 'dominant_eigenvalue_per_d', 'resolution_per_d', 'dominant_mode_states', 'dynamics_relative_residual', 'unanswered') if key in stability}
+    record['rule'] = UCT_DIRECT_WALK_ROUTE_RULE
+    balanced = stability.get('balanced_growth') or {}
+    record['balanced_growth'] = {key: balanced.get(key) for key in ('balanced', 'relative_residual', 'rate_per_d')}
+    if record.get('verdict') == 'stable' and balanced.get('balanced') is not True:
+        record['verdict'] = 'pools_unbalanced'
+    return (record, route)
+UCT_DIRECT_ADMISSION_RULE = "actions.UCT_DIRECT_ADMISSION_RULE: a direct asm2d_uct_mbr rating by the walk's route or pinned is admitted by the walk's own PAO temperature screen, invasion-test and EBPR-route admissions; a state refused is returned non_physical with its rated point, diagnostics and the refusal named, never optimal"
+UCT_DIRECT_SENSITIVITY_NOT_RATED = 'EBPR_SENSITIVITY_NOT_RATED_ON_A_DIRECT_RATING'
+_UCT_POOL_MG_L_KEYS = {'X_PAO': ('X_PAO_mg_L', 'x_pao_mg_l'), 'X_PHA': ('X_PHA_mg_L', 'x_pha_mg_l'), 'X_PP': ('X_PP_mg_L', 'x_pp_mg_l')}
+
+def _uct_stated_feed_pools(design_targets: Dict[str, Any]) -> Dict[str, float]:
+    """UCT_DIRECT_WALK_ROUTE_RULE: each PAO pool of the feed as the caller stated it [kg/m3], however small; 0.0 where
+    it is not stated. Refused by name: a stated pool negative, not finite or not a number."""
+    override = design_targets.get('feed_conc_kg_m3')
+    if not isinstance(override, Mapping):
+        override = design_targets.get('modified_asm2d_feed_conc_kg_m3')
+    pools: Dict[str, float] = {}
+    for pool, keys in _UCT_POOL_MG_L_KEYS.items():
+        if isinstance(override, Mapping):
+            raw, scale, where = (override.get(pool), 1.0, f'feed_conc_kg_m3.{pool}')
+        else:
+            key = next((key for key in keys if design_targets.get(key) is not None), keys[0])
+            raw, scale, where = (design_targets.get(key), 0.001, key)
+        if raw is None:
+            pools[pool] = 0.0
+            continue
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or (not math.isfinite(raw)) or (raw < 0):
+            raise ValueError(f'{where} must be a finite number at or above zero where stated; got {raw!r} ({UCT_DIRECT_WALK_ROUTE_RULE})')
+        pools[pool] = float(raw) * scale
+    return pools
+
+def _uct_direct_admission(pin: Dict[str, Any], ebpr: Dict[str, Any] | None, *, screen: Dict[str, Any], pools_reached: bool) -> Tuple[Dict[str, Any] | None, str | None]:
+    """UCT_DIRECT_ADMISSION_RULE: ``(admission, None)`` of an optimal direct UCT rating's PAO state, or ``(None,
+    refusal)``. ``pin``: diagnostics.non_ebpr_pin; ``ebpr``: the route's record (None where the route was not asked or
+    not run); ``screen``: the walk's PAO screen at the rating's temperature; ``pools_reached``: an invaded state's PAO
+    above the viability floor."""
+    return (None, 'UCT_DIRECT_ADMISSION_RULE: the EBPR/PAO admission of a direct UCT rating is house design logic excluded from the public release')
+
+def _uct_route_not_admitted(result: Any, refusal: str) -> Any:
+    """UCT_DIRECT_ADMISSION_RULE: the rated result returned non_physical with the refusal named; its rated point and
+    diagnostics kept."""
+    diagnostics = {**(result.diagnostics or {}), 'uct_ebpr_admission_refused': refusal}
+    if result.status != 'optimal':
+        return result.model_copy(update={'diagnostics': diagnostics})
+    report = _universal_infeasibility_report(model_family='ModifiedASM2D', solver_status='optimal', termination_condition='uct_ebpr_state_not_admitted', message=f"The rating converged on a PAO state the walk's admission refuses: {refusal}", remediation=[UCT_DIRECT_ADMISSION_RULE], diagnostic_basis={'uct_ebpr_start': diagnostics.get(UCT_EBPR_START_TARGET), 'note': "The solve CONVERGED; it was demoted by the walk's admission, not by the solver."})
+    return result.model_copy(update={'status': 'non_physical', 'solution_quality': 'non_physical', 'solver_infeasibility_report': report, 'diagnostics': diagnostics})
+
+def _uct_recycle_topology(options: Dict[str, Any]) -> str:
+    """diagnostics.recycle_topology of an asm2d_uct_mbr rating, from its configured returns (UCT_RECYCLE_OPTIONS_RULE);
+    the original circuit keeps its label."""
+    if options.get('ras_to_aerobic'):
+        return 'uct_s_return_to_aerobic_mlr_to_anoxic_r_return_to_anaerobic'
+    if options.get('mlr_ratio'):
+        return 'uct_s_return_and_mlr_to_anoxic_r_return_to_anaerobic'
+    return 'uct_s_return_to_anoxic_r_return_to_anaerobic'
+UCT_ANAEROBIC_RECYCLE_RULING_ID = 'HOUSE-LARGE-STP-A2O-MBR-ZONE-HRT-STANDARD-20261125'
+UCT_RECYCLE_OPTIONS_RULE = "actions.UCT_RECYCLE_OPTIONS_RULE: asm2d_uct_mbr's direct rating takes recycle_ratios.mlr (last aerobic stage -> anoxic inlet, x the group's whole inflow) and ras_return_target aerobic (s-return into the first aerobic stage, only with an MLR and no de-oxygenation zone); both need the reacting membrane tank; the native export takes neither"
+UCT_ANOXIC_SIDE_FEED_RULE = "actions.UCT_ANOXIC_SIDE_FEED_RULE: a direct asm2d_uct_mbr rating takes native_side_feeds role anoxic only (a soluble dose into the anoxic inlet, on the group's whole inflow); uct_carbon_tn_hold holds the permeate TN by its concentration of one component"
+UCT_SIDE_FEED_ROLES = ('anoxic',)
+
+def _uct_recycle_options(design_targets: Dict[str, Any], *, native_export: bool) -> Dict[str, Any]:
+    """`UCT_RECYCLE_OPTIONS_RULE`: the UCT's stated MLR ratio (0.0: none) and whether its s-return enters aeration;
+    refused by name where stated on the native export, not positive and finite, or the s-return to aeration without
+    an MLR. The membrane-tank and de-oxygenation conditions are checked where the train's geometry is read."""
+    mlr = _universal_recycle_target(design_targets, 'mlr')
+    nested = design_targets.get('recycle_ratios')
+    search = {**design_targets, **(nested if isinstance(nested, dict) else {})}
+    normalized = {str(key).strip().lower().replace('-', '_'): value for key, value in search.items()}
+    for key in ('mlr', 'mlr_q_over_qin', 'target_mlr_recycle_ratio', 'mlr_recycle_ratio', 'mixed_liquor_recycle_ratio', 'internal_recycle_ratio'):
+        raw = normalized.get(key)
+        if raw is not None and (isinstance(raw, bool) or not isinstance(raw, (int, float))):
+            raise ValueError(f'{UCT_MBR_TEMPLATE}: recycle_ratios {key} [Q] must be a number where stated; got {raw!r} ({UCT_RECYCLE_OPTIONS_RULE})')
+    target = design_targets.get(RAS_RETURN_TARGET)
+    if native_export and (mlr is not None or target not in (None, 'pre_anoxic')):
+        raise ValueError(f"{UCT_MBR_TEMPLATE}: the native export carries the walk's UCT group, which states no MLR and no s-return to aeration; mlr {mlr!r}, {RAS_RETURN_TARGET} {target!r} would be dropped ({UCT_RECYCLE_OPTIONS_RULE})")
+    if mlr is not None and (isinstance(mlr, bool) or not math.isfinite(float(mlr)) or float(mlr) <= 0):
+        raise ValueError(f'{UCT_MBR_TEMPLATE}: recycle_ratios.mlr [Q] must be positive and finite where stated; got {mlr!r} ({UCT_RECYCLE_OPTIONS_RULE})')
+    if target is not None and target not in RAS_RETURN_TARGETS:
+        raise ValueError(f'{RAS_RETURN_TARGET} {target!r} is not a zone the membrane-tank return can enter: one of {list(RAS_RETURN_TARGETS)} ({MBR_RETURN_TO_AERATION_RULE})')
+    to_aerobic = target == 'aerobic'
+    if to_aerobic and mlr is None:
+        raise ValueError(f'{UCT_MBR_TEMPLATE}: the s-return into aeration leaves the anoxic zone no nitrate return; state recycle_ratios.mlr with it ({UCT_RECYCLE_OPTIONS_RULE})')
+    return {'mlr_ratio': float(mlr) if mlr is not None else 0.0, 'ras_to_aerobic': to_aerobic}
+
+def _uct_option_geometry(options: Dict[str, Any], *, membrane_tank: Any, vdeox: float | None) -> None:
+    """`UCT_RECYCLE_OPTIONS_RULE`: the options' geometry conditions, refused by name."""
+    if (options['mlr_ratio'] or options['ras_to_aerobic']) and membrane_tank is None:
+        raise ValueError(f'{UCT_MBR_TEMPLATE}: an MLR or an s-return to aeration needs the reacting membrane tank (membrane_tank_reactor), so the membrane return leaves its own reactor ({UCT_RECYCLE_OPTIONS_RULE})')
+    if options['ras_to_aerobic'] and vdeox is not None:
+        raise ValueError(f'{UCT_MBR_TEMPLATE}: the de-oxygenation zone ({vdeox!r} m3) sits on the s-return, which enters aeration here; state no de-oxygenation volume with it ({UCT_RECYCLE_OPTIONS_RULE})')
+UCT_ANAEROBIC_RECYCLE_KEYS = ('anaerobic', 'anaerobic_recycle_ratio', 'anr', 'anr_q_over_qin', 'anoxic_to_anaerobic_recycle_ratio')
+UCT_DEOXYGENATION_UNIT = 'Deoxygenation'
+
+def _uct_s_recycle_default() -> Tuple[float, str]:
+    """The s-return where none is stated: a house design heuristic excluded from the public release, so a direct UCT
+    rating states its ``ras`` recycle target."""
+    raise ValueError('UCT_MBR_RULE: the default s-return (a house design heuristic) is excluded from the public release; state the ras recycle target')
 MEMBRANE_TANK_TARGET = 'membrane_tank_reactor'
 MEMBRANE_TANK_FIELDS = frozenset({'volume_m3', 'kla_o2_per_h', 's_o2_saturation_kg_m3', 'source'})
 MEMBRANE_TANK_LIQUOR_EQUIVALENCE = "the membrane tank's liquor is its retentate; the CSTR before the split is its V q_mbr (1 - f) / q_ret representation at the split's inlet (ModifiedASM2d rates first-degree homogeneous in the particulates)"
@@ -3572,17 +3979,69 @@ def _membrane_tank_target(design_targets: Dict[str, Any]) -> Dict[str, Any] | No
     if not isinstance(spec['source'], str) or not spec['source'].strip():
         raise ValueError(f'{MEMBRANE_TANK_TARGET}.source names where the volume and the O2 coefficients come from')
     return {**{field: float(spec[field]) for field in MEMBRANE_TANK_FIELDS - {'source'}}, 'source': spec['source']}
+ANOXIC_OXYGEN_TARGET = 'anoxic_reactor_oxygen'
+ANOXIC_OXYGEN_FIELDS = frozenset({'kla_o2_per_h', 's_o2_saturation_kg_m3', 'source'})
+ANOXIC_ZONE_BALANCE_RULE = "actions.ANOXIC_ZONE_BALANCE_RULE (HOUSE-ANOXIC-SWEEP-PHYSICAL-LIMIT-CHECK-20261207): every direct ModifiedASM2d rating with an anoxic zone reports design_parameters_settled.anoxic_zone: its volume, its own inflow (the solved inlet port's flow) and residence on it, its inlet and outlet NO3-N and N2-N, its liquor VSS by the package's own solids contents (utils.solids_aggregate.native_solids_mg_l) and the N2-N it makes (outlet less inlet N2 flow: ModifiedASM2d makes N2 only by denitrification and carries it conserved), the specific rate on its VSS; a read only, never a solve input"
+
+def _anoxic_zone_balance(m: Any, volume_m3: float, port_components: Any) -> Dict[str, Any]:
+    """`ANOXIC_ZONE_BALANCE_RULE`: the anoxic zone's own nitrogen balance off the solved model (mg/L, m3/d, kg N/d)."""
+    import pyomo.environ as pyo
+    from watertap_engine_mcp.utils.solids_aggregate import native_solids_mg_l, solids_parameters
+    unit = m.fs.Anoxic
+    inlet, outlet = (port_components(unit.inlet), port_components(unit.outlet))
+    q_in = float(pyo.value(unit.inlet.flow_vol[0])) * 86400.0
+    q_out = float(pyo.value(unit.outlet.flow_vol[0])) * 86400.0
+    vss = native_solids_mg_l(outlet, solids_parameters(m.fs.props))['VSS_mg_L']
+    denitrified = (q_out * outlet['S_N2'] - q_in * inlet['S_N2']) / 1000.0
+    return {'volume_m3': float(volume_m3), 'inlet_flow_m3_d': q_in, 'residence_min': float(volume_m3) / q_in * 1440.0 if q_in > 0 else None, 'inlet_no3_n_mg_L': inlet['S_NO3'], 'outlet_no3_n_mg_L': outlet['S_NO3'], 'inlet_n2_n_mg_L': inlet['S_N2'], 'outlet_n2_n_mg_L': outlet['S_N2'], 'vss_mg_L': vss, 'denitrified_n_kg_d': denitrified, 'sdnr_g_n_per_g_vss_d': denitrified / (float(volume_m3) * vss / 1000.0) if volume_m3 > 0 and vss > 0 else None, 'basis': ANOXIC_ZONE_BALANCE_RULE}
+
+def _anoxic_oxygen_target(design_targets: Dict[str, Any]) -> Dict[str, Any] | None:
+    """`ANOXIC_OXYGEN_TARGET` validated: every field stated, each number positive and finite; else refused by name."""
+    spec = design_targets.get(ANOXIC_OXYGEN_TARGET)
+    if spec is None:
+        return None
+    if not isinstance(spec, dict) or set(spec) != ANOXIC_OXYGEN_FIELDS:
+        raise ValueError(f'{ANOXIC_OXYGEN_TARGET} states exactly {sorted(ANOXIC_OXYGEN_FIELDS)}; got {spec!r}')
+    for field in ANOXIC_OXYGEN_FIELDS - {'source'}:
+        value = spec[field]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or (not math.isfinite(value)) or (value <= 0):
+            raise ValueError(f'{ANOXIC_OXYGEN_TARGET}.{field} must be a positive finite number; got {value!r}')
+    if not isinstance(spec['source'], str) or not spec['source'].strip():
+        raise ValueError(f'{ANOXIC_OXYGEN_TARGET}.source names where the O2 coefficients come from')
+    return {**{field: float(spec[field]) for field in ANOXIC_OXYGEN_FIELDS - {'source'}}, 'source': spec['source']}
+
+def _build_anoxic_reactor(fs: Any, anoxic_oxygen: Dict[str, Any] | None) -> Any:
+    """The anoxic zone of the direct MLE MBR train (`ANOXIC_OXYGEN_TARGET`): a CSTR_Injection aerated by its mixing air
+    where the target states its O2 coefficients, else the unaerated CSTR it always was."""
+    from idaes.models.unit_models import CSTR
+    from watertap.unit_models.cstr_injection import CSTR_Injection
+    if anoxic_oxygen is None:
+        return CSTR(property_package=fs.props, reaction_package=fs.rxn)
+    return CSTR_Injection(property_package=fs.props, reaction_package=fs.rxn, has_aeration=True)
+
+def _aerate_anoxic_reactor(unit: Any, anoxic_oxygen: Dict[str, Any], components: Any) -> None:
+    """`ANOXIC_OXYGEN_TARGET`: only oxygen crosses the anoxic zone's boundary besides its liquor, at its mixing air's KLa
+    toward S_O_eq (CSTR_Injection eq_mass_transfer); its DO is solved, not set."""
+    for component in components:
+        if component != 'S_O2':
+            unit.injection[:, :, component].fix(0)
+    unit.KLa.fix(anoxic_oxygen['kla_o2_per_h'])
+    unit.S_O_eq.set_value(anoxic_oxygen['s_o2_saturation_kg_m3'])
 SIDE_FEEDS_TARGET = 'native_side_feeds'
 SIDE_FEED_FIELDS = frozenset({'role', 'flow_m3_d', 'conc_kg_m3'})
-SIDE_FEED_ROLES = ('aerobic', 'mbr')
+SIDE_FEED_ROLES = ('aerobic', 'post_anoxic', 'mbr')
+TWO_RETURN_SIDE_FEED_ROLES = ('post_anoxic',)
 
-def _side_feeds_target(design_targets: Dict[str, Any], components: List[str], particulates: List[str], *, aerobic_only: bool) -> List[Dict[str, Any]]:
-    """`SIDE_FEEDS_TARGET` validated, in `SIDE_FEED_ROLES` order; else refused by name."""
+def _side_feeds_target(design_targets: Dict[str, Any], components: List[str], particulates: List[str], *, aerobic_only: bool, two_return: bool=False, post_anoxic: bool=False, uct_direct: bool=False) -> List[Dict[str, Any]]:
+    """`SIDE_FEEDS_TARGET` validated, in `SIDE_FEED_ROLES` order; else refused by name. ``two_return``: the direct
+    two-return rating, which takes roles `TWO_RETURN_SIDE_FEED_ROLES` from any caller (``post_anoxic`` only where the
+    train has a post-anoxic zone); otherwise the native export's single-return train, roles aerobic and mbr."""
     spec = design_targets.get(SIDE_FEEDS_TARGET)
     if spec is None:
         return []
-    if design_targets.get('process_balance_native_export') is not True:
+    if not two_return and (not uct_direct) and (design_targets.get('process_balance_native_export') is not True):
         raise ValueError(f"{SIDE_FEEDS_TARGET} is the qualified native export's only")
+    allowed = UCT_SIDE_FEED_ROLES if uct_direct else (TWO_RETURN_SIDE_FEED_ROLES if post_anoxic else ()) if two_return else tuple((r for r in SIDE_FEED_ROLES if r != 'post_anoxic'))
     if not isinstance(spec, list) or not spec:
         raise ValueError(f'{SIDE_FEEDS_TARGET} is a non-empty list of {sorted(SIDE_FEED_FIELDS)}; got {spec!r}')
     feeds: Dict[str, Dict[str, Any]] = {}
@@ -3590,8 +4049,8 @@ def _side_feeds_target(design_targets: Dict[str, Any], components: List[str], pa
         if not isinstance(item, dict) or set(item) != SIDE_FEED_FIELDS:
             raise ValueError(f'{SIDE_FEEDS_TARGET} entry states exactly {sorted(SIDE_FEED_FIELDS)}; got {item!r}')
         role = item['role']
-        if role not in SIDE_FEED_ROLES or role in feeds or (aerobic_only and role == 'aerobic'):
-            raise ValueError(f"{SIDE_FEEDS_TARGET}: role {role!r} is not one of {list(SIDE_FEED_ROLES)} once each, away from the train's feed reactor")
+        if role not in allowed or role in feeds or (aerobic_only and role == 'aerobic'):
+            raise ValueError(f"{SIDE_FEEDS_TARGET}: role {role!r} is not one of {list(allowed)} once each, away from the train's feed reactor (POST_ANOXIC_REAERATION_RULE)")
         flow = item['flow_m3_d']
         if isinstance(flow, bool) or not isinstance(flow, (int, float)) or (not math.isfinite(flow)) or (flow <= 0):
             raise ValueError(f'{SIDE_FEEDS_TARGET} {role}: flow_m3_d must be positive and finite; got {flow!r}')
@@ -3604,20 +4063,37 @@ def _side_feeds_target(design_targets: Dict[str, Any], components: List[str], pa
         if solids:
             raise ValueError(f'{SIDE_FEEDS_TARGET} {role}: a side feed carries no particulate; got {solids}')
         feeds[role] = {'role': role, 'flow_m3_d': float(flow), 'conc_kg_m3': {c: float(conc[c]) for c in components}}
-    return [feeds[role] for role in SIDE_FEED_ROLES if role in feeds]
+    return [feeds[role] for role in (UCT_SIDE_FEED_ROLES if uct_direct else SIDE_FEED_ROLES) if role in feeds]
 NON_EBPR_POOLS_PINNED_TARGET = 'non_ebpr_pools_pinned'
 EBPR_ROUTE_TARGET = 'ebpr_steady_state_on_invasion'
-BASE_PHASE_BY_START = {PLANT_STATE_START: 'base_plant_state_start', CONSTANT_START: 'base_constant_start'}
+EBPR_SEEDED_UNSCALED_RETRY_RULE = "actions.EBPR_SEEDED_UNSCALED_RETRY_RULE: on a direct asm2d_uct_mbr rating by the walk's route (never the native export), an EBPR-route seeded solve that raises or ends not optimal is solved once more from the settled state unscaled, its own recorded attempt; the retry's answer is the route's"
+STATED_WASTE_FLOW_DIRECT_ONLY_RULE = 'a rating that states waste_flow_m3_d and does not take the direct fixed-volume ModifiedASM2d path is refused by name; the generic pipeline never binds it (actions.STATED_WASTE_FLOW_DIRECT_ONLY_RULE)'
+BASE_PHASE_BY_START = {PLANT_STATE_START: 'base_plant_state_start', CONSTANT_START: 'base_constant_start', NEIGHBOUR_WARM_START: 'base_neighbour_warm_start'}
 PLANT_STATE_START_BOUND_PUSH = 1e-08
 PLANT_STATE_START_UNIT_SOLVER = 'ipopt-watertap'
 PLANT_STATE_START_DEFAULT_SOLVER_RETRY = "plant-state start re-formed on IDAES's default unit initialisation after the server's solver failed a reactor's initialisation (actions.PLANT_STATE_START_DEFAULT_SOLVER_RETRY)"
 PLANT_STATE_START_SEEDED_POOLS = ('X_PAO', 'X_PHA', 'X_PP')
 PLANT_STATE_START_POOL_SEED_KG_M3 = 1e-06
+PLANT_STATE_START_ANOXIC_AT_BASIN_RULE = "[CODE] actions.PLANT_STATE_START_ANOXIC_AT_BASIN_RULE: on the plant-state start the anoxic reactor's outlet is seeded at the start's basin estimate (its solids, solubles and temperature), as the aerobic reactors' are, never at a copy of its inlet; its flow is the anoxic reactor's OWN inlet flow as the initialisation reads it at that moment (the tear guess where it is the tear; on a train whose return sludge enters aeration it sits upstream of the recycle mixer and sees no return, so never the aerobic basin's flow); on both the server's unit solver and IDAES's default retry (PLANT_STATE_START_DEFAULT_SOLVER_RETRY). An initial point only: the solve, its acceptance and the constant-start fallback are unchanged"
+
+def _plant_state_anoxic_start_state(aerobic_start_state: Dict[str, Any], anoxic_inlet_flow_m3_s: float) -> Dict[str, Any]:
+    """The anoxic reactor's initialisation state on the plant-state start (`PLANT_STATE_START_ANOXIC_AT_BASIN_RULE`):
+    the basin estimate's composition, temperature and pressure at the anoxic reactor's own inlet flow (m3/s)."""
+    flow = float(anoxic_inlet_flow_m3_s)
+    if not (math.isfinite(flow) and flow > 0):
+        raise _PlantStateStartNotFormed(f'the anoxic inlet flow is {anoxic_inlet_flow_m3_s!r} m3/s')
+    return {**aerobic_start_state, 'conc_mass_comp': dict(aerobic_start_state['conc_mass_comp']), 'flow_vol': flow}
+
+def _anoxic_unit_start_state(unit: Any, aerobic_start_state: Dict[str, Any]) -> Dict[str, Any]:
+    """`_plant_state_anoxic_start_state` at the flow the anoxic reactor's inlet carries when its initialisation is
+    called (the sequential pass has set it): the tear guess where it is the tear, else what reaches it."""
+    import pyomo.environ as pyo
+    return _plant_state_anoxic_start_state(aerobic_start_state, pyo.value(unit.control_volume.properties_in[0].flow_vol))
 
 class _PlantStateStartNotFormed(ValueError):
     """The plant-state start cannot be formed from these inputs; the constant start runs and records why."""
 
-def _modified_asm2d_plant_state_start(*, reaction_params: Any, components: List[str], particulates: List[str], feed_conc_kg_m3: Dict[str, float], feed_flow_m3_d: float, recycle_ratio: float, waste_flow_m3_d: float, anoxic_volume_m3: float, aerobic_volumes_m3: List[float], do_setpoint_kg_m3: float, particulate_permeate_fraction: float, temperature_k: float, pressure_pa: float, seeded_pool_guess_kg_m3: Dict[str, float], aerobic_only: bool=False) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+def _modified_asm2d_plant_state_start(*, reaction_params: Any, components: List[str], particulates: List[str], feed_conc_kg_m3: Dict[str, float], feed_flow_m3_d: float, recycle_ratio: float, waste_flow_m3_d: float, anoxic_volume_m3: float, aerobic_volumes_m3: List[float], do_setpoint_kg_m3: float, particulate_permeate_fraction: float, temperature_k: float, pressure_pa: float, seeded_pool_guess_kg_m3: Dict[str, float], aerobic_only: bool=False, uct: Dict[str, float] | None=None, mlr_ratio: float=0.0, post_anoxic_volume_m3: float=0.0, effluent_solids_kg_cod_m3: float | None=None) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
     """Estimate the anoxic-inlet (tear) stream from the plant's own inputs: an INITIAL POINT, not a result."""
     import pyomo.environ as pyo
     per_day = 1 / pyo.units.day
@@ -3639,6 +4115,14 @@ def _modified_asm2d_plant_state_start(*, reaction_params: Any, components: List[
             raise _PlantStateStartNotFormed(f'the feed carries no {component}')
         return float(feed_conc_kg_m3[component])
     volume = (0.0 if aerobic_only else float(anoxic_volume_m3)) + float(sum(aerobic_volumes_m3))
+    if uct is not None:
+        volume += float(uct['anaerobic_volume_m3']) + float(uct['return_volume_m3'])
+    if post_anoxic_volume_m3:
+        volume += float(post_anoxic_volume_m3)
+    if not math.isfinite(mlr_ratio) or mlr_ratio < 0:
+        raise _PlantStateStartNotFormed(f'internal recycle ratio is {mlr_ratio!r}')
+    if effluent_solids_kg_cod_m3 is not None and (not (math.isfinite(effluent_solids_kg_cod_m3) and effluent_solids_kg_cod_m3 > 0)):
+        raise _PlantStateStartNotFormed(f'effluent solids are {effluent_solids_kg_cod_m3!r} kg COD/m3')
     plant = {'feed flow': feed_flow_m3_d, 'recycle ratio': recycle_ratio, 'waste flow': waste_flow_m3_d, 'reactor volume': volume, 'DO setpoint': do_setpoint_kg_m3}
     for label, value in plant.items():
         if not math.isfinite(value) or value <= 0:
@@ -3647,8 +4131,17 @@ def _modified_asm2d_plant_state_start(*, reaction_params: Any, components: List[
         raise _PlantStateStartNotFormed(f'membrane particulate permeate fraction is {particulate_permeate_fraction!r}')
     tear_flow = feed_flow_m3_d * (1.0 + recycle_ratio)
     retentate_flow = feed_flow_m3_d * recycle_ratio + waste_flow_m3_d
-    concentration = (1.0 - particulate_permeate_fraction) * tear_flow / retentate_flow
-    solids_retention = volume / (waste_flow_m3_d * concentration + particulate_permeate_fraction * tear_flow)
+    separator_flow = tear_flow
+
+    def retention(escape: float) -> Tuple[float, float]:
+        """(underflow / basin particulates, solids retention) at particulate escape fraction ``escape``."""
+        factor = (1.0 - escape) * separator_flow / retentate_flow
+        return (factor, volume / (waste_flow_m3_d * factor + escape * separator_flow))
+    concentration, solids_retention = retention(particulate_permeate_fraction)
+    if uct is not None:
+        tear_flow = feed_flow_m3_d * (1.0 + recycle_ratio + float(uct['anaerobic_recycle_ratio']))
+    if mlr_ratio:
+        tear_flow = feed_flow_m3_d * (1.0 + recycle_ratio + mlr_ratio)
     y_h, y_a, f_xi = (read('Y_H'), read('Y_A'), read('f_XI'))
     b_h, b_aut = (read('b_H', per_day), read('b_AUT', per_day))
     mu_h, mu_aut, k_h = (read('mu_H', per_day), read('mu_AUT', per_day), read('K_H', per_day))
@@ -3656,49 +4149,82 @@ def _modified_asm2d_plant_state_start(*, reaction_params: Any, components: List[
     oxygen_h = oxygen / (read('KH_O2', kg_per_m3) + oxygen)
     oxygen_aut = oxygen / (read('KA_O2', kg_per_m3) + oxygen)
     oxygen_hydrolysis = oxygen / (read('KL_O2', kg_per_m3) + oxygen)
-    loss_h = 1.0 / solids_retention + b_h
-    if mu_h * oxygen_h <= loss_h:
-        raise _PlantStateStartNotFormed(f'heterotrophs cannot be sustained at the estimated solids retention ({solids_retention:.3g} d): mu_H x fO2 <= 1/SRT + b_H')
-    growth_fraction = loss_h / (mu_h * oxygen_h)
-    s_f = read('K_F', kg_per_m3) * growth_fraction / (1.0 - growth_fraction)
-    s_a = read('KH_A', kg_per_m3) * growth_fraction / (1.0 - growth_fraction)
-    degradable_load = feed_flow_m3_d * max(feed('S_F') + feed('S_A') + feed('X_S') - s_f - s_a, 0.0)
-    x_h = (y_h * degradable_load + feed_flow_m3_d * feed('X_H')) / (volume * (1.0 / solids_retention + b_h * (1.0 - y_h * (1.0 - f_xi))))
-    if not x_h > 0:
-        raise _PlantStateStartNotFormed('the feed carries no degradable COD and no heterotrophs')
-    i_nbm, i_nxi, i_nxs = (read('i_NBM'), read('i_NXI'), read('i_NXS'))
-    i_nsf = read('i_NSF')
-    x_i_heterotrophic = (feed_flow_m3_d * feed('X_I') + f_xi * b_h * x_h * volume) * solids_retention / volume
-    nitrogen_in = feed_flow_m3_d * (feed('S_NH4') + i_nsf * feed('S_F') + i_nxs * feed('X_S') + i_nxi * feed('X_I') + i_nbm * (feed('X_H') + feed('X_AUT')))
-    nitrogen_in_solids = (i_nbm * x_h + i_nxi * x_i_heterotrophic) * volume / solids_retention
-    nitrogen_available = nitrogen_in - nitrogen_in_solids - feed_flow_m3_d * i_nsf * s_f
-    if not nitrogen_available > 0:
-        raise _PlantStateStartNotFormed("the feed's nitrogen does not cover the nitrogen of the wasted solids (nitrogen-limited growth)")
-    loss_aut = 1.0 / solids_retention + b_aut
-    nitrified = 0.0
-    s_nh4 = nitrogen_available / feed_flow_m3_d
-    if mu_aut * oxygen_aut > loss_aut:
-        nitrifier_fraction = loss_aut / (mu_aut * oxygen_aut)
-        s_nh4_nitrifying = read('KA_NH4', kg_per_m3) * nitrifier_fraction / (1.0 - nitrifier_fraction)
-        if s_nh4_nitrifying < s_nh4:
-            nitrified = nitrogen_available - feed_flow_m3_d * s_nh4_nitrifying
-            s_nh4 = s_nh4_nitrifying
-    x_aut = (y_a * nitrified + feed_flow_m3_d * feed('X_AUT')) / (volume * loss_aut)
-    x_i = (feed_flow_m3_d * feed('X_I') + f_xi * (b_h * x_h + b_aut * x_aut) * volume) * solids_retention / volume
-    supply_per_heterotroph = (feed_flow_m3_d * feed('X_S') / volume + (1.0 - f_xi) * (b_h * x_h + b_aut * x_aut)) / x_h
-    if k_h * oxygen_hydrolysis <= supply_per_heterotroph:
-        raise _PlantStateStartNotFormed('hydrolysis cannot keep up with the slowly degradable COD supplied (K_H x fO2)')
-    x_s = read('KL_X') * supply_per_heterotroph / (k_h * oxygen_hydrolysis - supply_per_heterotroph) * x_h
+
+    def biology(solids_retention: float) -> Tuple[float, ...]:
+        """The basin's biology at ``solids_retention`` (d): (s_f, s_a, s_nh4, nitrified, x_h, x_aut, x_i, x_s)."""
+        loss_h = 1.0 / solids_retention + b_h
+        if mu_h * oxygen_h <= loss_h:
+            raise _PlantStateStartNotFormed(f'heterotrophs cannot be sustained at the estimated solids retention ({solids_retention:.3g} d): mu_H x fO2 <= 1/SRT + b_H')
+        growth_fraction = loss_h / (mu_h * oxygen_h)
+        s_f = read('K_F', kg_per_m3) * growth_fraction / (1.0 - growth_fraction)
+        s_a = read('KH_A', kg_per_m3) * growth_fraction / (1.0 - growth_fraction)
+        degradable_load = feed_flow_m3_d * max(feed('S_F') + feed('S_A') + feed('X_S') - s_f - s_a, 0.0)
+        x_h = (y_h * degradable_load + feed_flow_m3_d * feed('X_H')) / (volume * (1.0 / solids_retention + b_h * (1.0 - y_h * (1.0 - f_xi))))
+        if not x_h > 0:
+            raise _PlantStateStartNotFormed('the feed carries no degradable COD and no heterotrophs')
+        i_nbm, i_nxi, i_nxs = (read('i_NBM'), read('i_NXI'), read('i_NXS'))
+        i_nsf = read('i_NSF')
+        x_i_heterotrophic = (feed_flow_m3_d * feed('X_I') + f_xi * b_h * x_h * volume) * solids_retention / volume
+        nitrogen_in = feed_flow_m3_d * (feed('S_NH4') + i_nsf * feed('S_F') + i_nxs * feed('X_S') + i_nxi * feed('X_I') + i_nbm * (feed('X_H') + feed('X_AUT')))
+        nitrogen_in_solids = (i_nbm * x_h + i_nxi * x_i_heterotrophic) * volume / solids_retention
+        nitrogen_available = nitrogen_in - nitrogen_in_solids - feed_flow_m3_d * i_nsf * s_f
+        if not nitrogen_available > 0:
+            raise _PlantStateStartNotFormed("the feed's nitrogen does not cover the nitrogen of the wasted solids (nitrogen-limited growth)")
+        loss_aut = 1.0 / solids_retention + b_aut
+        nitrified = 0.0
+        s_nh4 = nitrogen_available / feed_flow_m3_d
+        if mu_aut * oxygen_aut > loss_aut:
+            nitrifier_fraction = loss_aut / (mu_aut * oxygen_aut)
+            s_nh4_nitrifying = read('KA_NH4', kg_per_m3) * nitrifier_fraction / (1.0 - nitrifier_fraction)
+            if s_nh4_nitrifying < s_nh4:
+                nitrified = nitrogen_available - feed_flow_m3_d * s_nh4_nitrifying
+                s_nh4 = s_nh4_nitrifying
+        x_aut = (y_a * nitrified + feed_flow_m3_d * feed('X_AUT')) / (volume * loss_aut)
+        x_i = (feed_flow_m3_d * feed('X_I') + f_xi * (b_h * x_h + b_aut * x_aut) * volume) * solids_retention / volume
+        supply_per_heterotroph = (feed_flow_m3_d * feed('X_S') / volume + (1.0 - f_xi) * (b_h * x_h + b_aut * x_aut)) / x_h
+        if k_h * oxygen_hydrolysis <= supply_per_heterotroph:
+            raise _PlantStateStartNotFormed('hydrolysis cannot keep up with the slowly degradable COD supplied (K_H x fO2)')
+        x_s = read('KL_X') * supply_per_heterotroph / (k_h * oxygen_hydrolysis - supply_per_heterotroph) * x_h
+        return (s_f, s_a, s_nh4, nitrified, x_h, x_aut, x_i, x_s)
+    escape_record: Dict[str, Any] | None = None
+    if effluent_solids_kg_cod_m3 is None:
+        s_f, s_a, s_nh4, nitrified, x_h, x_aut, x_i, x_s = biology(solids_retention)
+    else:
+        effluent_flow = feed_flow_m3_d - waste_flow_m3_d
+        escape, converged = (0.0, False)
+        for iteration in range(1, 201):
+            concentration, solids_retention = retention(escape)
+            s_f, s_a, s_nh4, nitrified, x_h, x_aut, x_i, x_s = biology(solids_retention)
+            basin_solids = x_h + x_aut + x_i + x_s
+            target = min(effluent_solids_kg_cod_m3 * effluent_flow / (separator_flow * basin_solids), 0.5)
+            if abs(target - escape) <= 1e-12 + 1e-09 * target:
+                escape, converged = (target, True)
+                break
+            escape = 0.5 * (escape + target)
+        if not converged:
+            raise _PlantStateStartNotFormed('the clarifier escape and the solids retention did not settle in 200 iterations')
+        concentration, solids_retention = retention(escape)
+        s_f, s_a, s_nh4, nitrified, x_h, x_aut, x_i, x_s = biology(solids_retention)
+        escape_record = {'particulate_escape_fraction_estimate': escape, 'iterations': iteration, 'effluent_solids_mg_cod_L': effluent_solids_kg_cod_m3 * 1000.0}
     oxidised = (nitrified + feed_flow_m3_d * feed('S_NO3')) / feed_flow_m3_d
-    s_no3 = oxidised if aerobic_only else oxidised / (1.0 + recycle_ratio)
+    s_no3 = oxidised if aerobic_only else oxidised / (1.0 + recycle_ratio + mlr_ratio)
     s_n2 = feed('S_N2') + oxidised - s_no3
     basin = {component: feed(component) for component in components}
     basin.update({'S_F': s_f, 'S_A': s_a, 'S_NH4': s_nh4, 'S_NO3': s_no3, 'S_N2': s_n2, 'S_O2': oxygen, 'X_H': x_h, 'X_AUT': x_aut, 'X_I': x_i, 'X_S': x_s})
+    ebpr_seed: Dict[str, Any] | None = None
+    if uct is not None:
+        ebpr_seed = _uct_ebpr_pool_estimate(read=read, feed=feed, feed_flow_m3_d=feed_flow_m3_d, volume_m3=volume, srt_d=solids_retention, kg_per_m3=kg_per_m3, per_day=per_day)
+        basin.update(ebpr_seed['basin_kg_m3'])
     tear = {}
     for component in components:
         recycled = basin[component] * (concentration if component in particulates else 1.0)
-        tear[component] = (feed(component) + recycle_ratio * recycled) / (1.0 + recycle_ratio)
+        if mlr_ratio:
+            tear[component] = (feed(component) + recycle_ratio * recycled + mlr_ratio * basin[component]) / (1.0 + recycle_ratio + mlr_ratio)
+        else:
+            tear[component] = (feed(component) + recycle_ratio * recycled) / (1.0 + recycle_ratio)
     for component in PLANT_STATE_START_SEEDED_POOLS:
+        if ebpr_seed is not None:
+            break
         if component not in seeded_pool_guess_kg_m3:
             raise _PlantStateStartNotFormed(f'no seed is given for {component}')
         tear[component] = basin[component] = float(seeded_pool_guess_kg_m3[component])
@@ -3707,17 +4233,105 @@ def _modified_asm2d_plant_state_start(*, reaction_params: Any, components: List[
             if not math.isfinite(value) or value < 0:
                 raise _PlantStateStartNotFormed(f'the estimate of {component} at the {where} is {value!r}')
     guess = {'flow_vol': {0: tear_flow / 86400.0}, 'conc_mass_comp': {(0, component): tear[component] for component in components}, 'temperature': {0: temperature_k}, 'pressure': {0: pressure_pa}}
-    aerobic_state = {'flow_vol': tear_flow / 86400.0, 'temperature': temperature_k, 'pressure': pressure_pa, 'conc_mass_comp': {component: basin[component] for component in components}}
+    aerobic_state = {'flow_vol': (tear_flow if uct is None else feed_flow_m3_d * (1.0 + recycle_ratio)) / 86400.0, 'temperature': temperature_k, 'pressure': pressure_pa, 'conc_mass_comp': {component: basin[component] for component in components}}
     record = {'start': PLANT_STATE_START, 'statement': "initial point of the nonlinear solve, estimated from the plant's own inputs; not a result", 'solids_retention_estimate_d': solids_retention, 'retentate_over_basin_particulates': concentration, 'anoxic_inlet_flow_m3_d': tear_flow, 'nitrified_estimate_kg_n_d': nitrified, 'basin_estimate_mg_l': {component: basin[component] * 1000.0 for component in components}, 'coefficients_read_from_the_reaction_block': coefficients}
+    if ebpr_seed is not None:
+        record['uct'] = {**{key: float(value) for key, value in uct.items()}, 'ebpr_pool_seed': ebpr_seed['record']}
+    if mlr_ratio or post_anoxic_volume_m3 or escape_record is not None:
+        record['two_return'] = {'mlr_ratio': mlr_ratio, 'post_anoxic_volume_m3': float(post_anoxic_volume_m3 or 0.0), 'separator_flow_m3_d': separator_flow, **(escape_record or {})}
     return (guess, aerobic_state, record)
 
-def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_name: str, template_config: Dict[str, Any], design_targets: Dict[str, Any], fractionation: Any, initial_start: str | None=None, default_solver_unit_initialisation: bool=False, prior_solve_attempts: List[Dict[str, Any]] | None=None, kinetics_record: Dict[str, Any] | None=None) -> SolveResult | None:
+def _uct_ebpr_pool_estimate(*, read: Any, feed: Any, feed_flow_m3_d: float, volume_m3: float, srt_d: float, kg_per_m3: Any, per_day: Any) -> Dict[str, Any]:
+    """The PAO/PHA/PP pools of an asm2d_uct_mbr start (UCT_MBR_RULE): an INITIAL POINT on the bio-P branch, never a
+    result. A trace start sits beside the PAO-free root (X_PAO = 0 satisfies every steady-state row at any substrate,
+    as X_AUT = 0 does: solver/nitrifier_invasion.py), which an anaerobic selector exists to avoid; the solve owns the
+    answer either way. Every coefficient is read off the installed reaction block:
+
+    * X_PAO: Y_PAO A SRT / (V (1 + b_PAO SRT)), A the feed's S_A + S_F (the most VFA fermentation can hand the PAOs;
+      the steady-state biomass balance of solver/ebpr_steady_state.ray_seed's acetate limit);
+    * X_PP: the smaller of K_MAX X_PAO / 2 (inside the storage domain, X_PP/X_PAO < K_MAX) and the feed phosphate
+      over the retention, Q S_PO4 SRT / V (the most polyphosphate the plant can hold);
+    * X_PHA: KP_PHA X_PAO (the PHA saturation ratio, off the 0/0 of the rate rows)."""
+    y_pao, b_pao = (read('Y_PAO'), read('b_PAO', per_day))
+    k_max, k_pha = (read('K_MAX'), read('KP_PHA'))
+    acetate_kg_d = feed_flow_m3_d * (feed('S_A') + feed('S_F'))
+    x_pao = y_pao * acetate_kg_d * srt_d / (volume_m3 * (1.0 + b_pao * srt_d))
+    phosphorus_kg_m3 = feed_flow_m3_d * feed('S_PO4') * srt_d / volume_m3
+    x_pp = min(0.5 * k_max * x_pao, phosphorus_kg_m3)
+    x_pha = k_pha * x_pao
+    if not all((math.isfinite(value) and value > 0 for value in (x_pao, x_pp, x_pha))):
+        raise _PlantStateStartNotFormed(f'the EBPR pool estimate is not positive (X_PAO {x_pao!r}, X_PP {x_pp!r}, X_PHA {x_pha!r} kg/m3)')
+    return {'basin_kg_m3': {'X_PAO': x_pao, 'X_PP': x_pp, 'X_PHA': x_pha}, 'record': {'basis': 'X_PAO = Y_PAO A SRT / (V (1 + b_PAO SRT)), A = Q (S_A + S_F) of the feed; X_PP = min(K_MAX X_PAO / 2, Q S_PO4 SRT / V); X_PHA = KP_PHA X_PAO; an initial point only', 'acetate_and_fermentable_kg_cod_d': acetate_kg_d, 'X_PAO_mg_L': x_pao * 1000.0, 'X_PP_mg_L': x_pp * 1000.0, 'X_PHA_mg_L': x_pha * 1000.0, 'phosphorus_limit_mg_L': phosphorus_kg_m3 * 1000.0}}
+UCT_ZONE_COMPONENTS = ('S_O2', 'S_NO3', 'S_NH4', 'S_PO4', 'S_A', 'S_F', 'X_PAO', 'X_PP', 'X_PHA', 'X_AUT', 'X_H')
+
+def _uct_settled(m: Any, *, recycle_ratio: float, anaerobic_recycle: float, recycle_bases: Dict[str, str], qwas_m3_d: float, vana: float, vanox: float, vaer_total: float, vdeox: float | None, reactors: List[Any], port_components: Any, mlss_mg_l: Any, options: Dict[str, Any] | None=None) -> Dict[str, Any]:
+    """The UCT train's own rows of ``design_parameters_settled``: volumes, both returns with their bases, and each
+    zone's liquor (its outlet; the membrane tank's is its retentate, MEMBRANE_TANK_LIQUOR_EQUIVALENCE) and the streams
+    entering the anaerobic and anoxic zones and each return, in mg/L (S_PO4, X_PP as P; N species as N)."""
+    import pyomo.environ as pyo
+
+    def state(port: Any) -> Dict[str, Any]:
+        conc = port_components(port)
+        return {'flow_m3_d': float(pyo.value(port.flow_vol[0])) * 86400.0, **{component: conc[component] for component in UCT_ZONE_COMPONENTS}, 'MLSS_mg_L': mlss_mg_l(conc)}
+    zones = {}
+    for unit in reactors:
+        port = m.fs.SludgeSplitter.inlet if unit.local_name == 'MembraneTank' else unit.outlet
+        zones[unit.local_name] = state(port)
+    volumes = {'Anaerobic': vana, 'Anoxic': vanox, 'Aerobic': vaer_total}
+    if vdeox is not None:
+        volumes[UCT_DEOXYGENATION_UNIT] = vdeox
+    return {'reactor_volumes_m3': volumes, 'recycle_ratios_actual': {'ras': recycle_ratio, 'anaerobic': anaerobic_recycle, 'was_flow_m3_d': qwas_m3_d, 'basis': dict(recycle_bases), 'mlr': (options or {}).get('mlr_ratio', 0.0), 's_return_into': 'aerobic' if (options or {}).get('ras_to_aerobic') else 'anoxic'}, 'uct_zones_mg_L': zones, 'uct_streams_mg_L': {'anaerobic_inlet': state(m.fs.MX1.outlet), 'anoxic_inlet': state(m.fs.MX2.outlet), 's_return': state(m.fs.RASPressure.outlet), 'r_return': state(m.fs.ANRPressure.outlet), **({'mlr': state(m.fs.MLRPressure.outlet)} if (options or {}).get('mlr_ratio') else {})}}
+
+def _direct_rating_with_carbon_tn_hold(hold_spec: Any, *, inverse_design: bool, was_hold: bool, started: float, engine_template_name: str, template_config: Dict[str, Any], design_targets: Dict[str, Any], fractionation: Any, kinetics_record: Dict[str, Any] | None, influent_iss: Dict[str, Any] | None) -> SolveResult:
+    """CARBON_TN_HOLD_RULE: the direct asm2d_uct_mbr rating repeated at the anoxic dose that holds the stated permeate
+    TN; refused by name where it does not apply (an inverse design, a WAS hold beside it, another template, the native
+    export, no anoxic side feed carrying the held component)."""
+    from watertap_engine_mcp.solver.carbon_tn_hold import CARBON_TN_HOLD_RULE, CARBON_TN_HOLD_TARGET, hold_tn_on_dose, parse_hold
+
+    def refused(condition: str, message: str) -> SolveResult:
+        report = _universal_infeasibility_report(model_family='ModifiedASM2D', solver_status='not_started', termination_condition=condition, message=message, remediation=[CARBON_TN_HOLD_RULE, UCT_ANOXIC_SIDE_FEED_RULE], diagnostic_basis={'engine_template': engine_template_name})
+        return _universal_empty_result(status='infeasible_structured', solve_seconds=time.monotonic() - started, diagnostics={'direct_rating_path': 'not_taken'}, report=report)
+    return refused('carbon_tn_hold_excluded_from_public_release', f'{CARBON_TN_HOLD_TARGET}: the permeate-TN basis the hold searches on is a house design heuristic excluded from the public release')
+
+def _direct_rating_with_was_hold(hold_spec: Any, *, inverse_design: bool, started: float, engine_template_name: str, template_config: Dict[str, Any], design_targets: Dict[str, Any], fractionation: Any, kinetics_record: Dict[str, Any] | None, influent_iss: Dict[str, Any] | None) -> SolveResult:
+    """WAS_HOLD_RULE: the direct rating repeated at the WAS flow that holds the stated target; refused by name where
+    the direct path does not apply (an inverse design, no starting WAS flow, a template the path does not rate)."""
+    from watertap_engine_mcp.solver.was_hold import WAS_HOLD_RULE, WAS_HOLD_TARGET, hold_on_waste_flow, parse_hold
+
+    def refused(condition: str, message: str) -> SolveResult:
+        report = _universal_infeasibility_report(model_family='ModifiedASM2D', solver_status='not_started', termination_condition=condition, message=message, remediation=[WAS_HOLD_RULE], diagnostic_basis={'engine_template': engine_template_name})
+        return _universal_empty_result(status='infeasible_structured', solve_seconds=time.monotonic() - started, diagnostics={'direct_rating_path': 'not_taken'}, report=report)
+    spec = parse_hold(hold_spec)
+    qw0 = _universal_target_float(design_targets, 'waste_flow_m3_d', 'qwas_m3d', 'Qwas_m3d', 'was_flow_m3_d')
+    if inverse_design:
+        return refused('was_hold_on_an_inverse_design', f'{WAS_HOLD_TARGET} holds a rating; an inverse design sizes')
+    if qw0 is None:
+        return refused('was_hold_needs_a_starting_waste_flow', f'{WAS_HOLD_TARGET} starts from a stated waste_flow_m3_d [m3/d]; none is stated')
+    targets = {key: value for key, value in design_targets.items() if key not in (WAS_HOLD_TARGET, 'qwas_m3d', 'Qwas_m3d', 'was_flow_m3_d')}
+
+    def evaluate(qw: float) -> Tuple[Any, float | None]:
+        result = _modified_asm2d_mbr_rating_direct_result(started=started, engine_template_name=engine_template_name, template_config=deepcopy(template_config), design_targets={**targets, 'waste_flow_m3_d': qw}, fractionation=fractionation, kinetics_record=deepcopy(kinetics_record), influent_iss=influent_iss)
+        if result is None:
+            return (None, None)
+        settled = result.design_parameters_settled or {}
+        held = settled.get(spec['quantity']) if result.status == 'optimal' else None
+        return (result, float(held) if isinstance(held, (int, float)) else None)
+    result, record = hold_on_waste_flow(evaluate, waste_flow_m3_d=qw0, feed_flow_m3_d=float(template_config['feed_flow_m3_per_day']), hold=spec)
+    if result is None:
+        return refused('was_hold_direct_path_not_taken', f'{WAS_HOLD_TARGET} holds a direct fixed-volume ModifiedASM2d rating ({sorted(DIRECT_FIXED_VOLUME_RATING_TEMPLATES)}, model_variant modified_asm2d); this solve is not one')
+    result.design_parameters_settled = {**(result.design_parameters_settled or {}), WAS_HOLD_TARGET: record}
+    return result
+
+def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_name: str, template_config: Dict[str, Any], design_targets: Dict[str, Any], fractionation: Any, initial_start: str | None=None, default_solver_unit_initialisation: bool=False, prior_solve_attempts: List[Dict[str, Any]] | None=None, kinetics_record: Dict[str, Any] | None=None, influent_iss: Dict[str, Any] | None=None) -> SolveResult | None:
     """Solve the fixed-volume ModifiedASM2d MBR rating oracle path directly."""
-    if engine_template_name not in NATIVE_MBR_RATING_TEMPLATES:
+    if engine_template_name not in DIRECT_FIXED_VOLUME_RATING_TEMPLATES:
         return None
     if template_config.get('property_package') != PropertyPackageType.MODIFIED_ASM2D:
         return None
-    if not bool(template_config.get('combined_mbr_recycle')):
+    two_return = engine_template_name in TWO_RETURN_RATING_TEMPLATES
+    clarifier = engine_template_name in CLARIFIER_RATING_TEMPLATES
+    post_anoxic = engine_template_name in POST_ANOXIC_RATING_TEMPLATES
+    if not two_return and (not bool(template_config.get('combined_mbr_recycle'))):
         return None
     qwas_m3_d = _universal_target_float(design_targets, 'waste_flow_m3_d', 'qwas_m3d', 'Qwas_m3d', 'was_flow_m3_d')
     if qwas_m3_d is None:
@@ -3728,6 +4342,41 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
     ebpr_route = design_targets.get(EBPR_ROUTE_TARGET) is True
     if ebpr_route and (not pin_pools):
         raise ValueError(f'{EBPR_ROUTE_TARGET} is asked only with {NON_EBPR_POOLS_PINNED_TARGET}')
+    uct = engine_template_name == UCT_MBR_TEMPLATE
+    uct_start = _uct_ebpr_start(design_targets, uct=uct, native_export=design_targets.get('process_balance_native_export') is True)
+    if uct_start in ('walk_route', 'pinned'):
+        pin_pools, ebpr_route = (True, uct_start == 'walk_route')
+    uct_options = _uct_recycle_options(design_targets, native_export=design_targets.get('process_balance_native_export') is True) if uct else {'mlr_ratio': 0.0, 'ras_to_aerobic': False}
+    uct_mlr, uct_ras_to_aerobic = (uct_options['mlr_ratio'] > 0.0, uct_options['ras_to_aerobic'])
+    if uct and design_targets.get('process_balance_native_export') is True:
+        carried = [target for target in (SIDE_FEEDS_TARGET,) if design_targets.get(target) not in (None, False)]
+        if carried:
+            raise ValueError(f'{UCT_MBR_TEMPLATE} builds no side feed; {carried} would be dropped (its r-return split is stated on the feed alone) ({UCT_NATIVE_EXPORT_RULE})')
+    if two_return:
+        carried = [target for target in ('process_balance_native_export', NON_EBPR_POOLS_PINNED_TARGET, EBPR_ROUTE_TARGET, MEMBRANE_TANK_TARGET, ANOXIC_OXYGEN_TARGET, *(() if post_anoxic else (SIDE_FEEDS_TARGET,))) if design_targets.get(target) not in (None, False) and (not (engine_template_name == MBR_POST_NATIVE_TEMPLATE and target in MBR_POST_NATIVE_TARGETS))]
+        if carried:
+            raise ValueError(f"{engine_template_name} is rated on the direct path as a rating only; {carried} read a single-return MBR train (the walk's native route, its pinned PAO pools, PAO invasion test, EBPR route, side feeds and reacting membrane tank) and would be dropped ({DIRECT_CLARIFIER_POST_RATING_RULE})")
+    ras_to_aerobic = not uct and _ras_return_target(design_targets, engine_template_name) == 'aerobic'
+    mlr_ratio = uct_options['mlr_ratio']
+    effluent_tss_mg_l: float | None = None
+    if two_return:
+        stated_ras = _universal_recycle_target(design_targets, 'ras')
+        stated_mlr = _universal_recycle_target(design_targets, 'mlr')
+        for label, value in (('ras', stated_ras), ('mlr', stated_mlr)):
+            if value is None or isinstance(value, bool) or (not math.isfinite(float(value))) or (float(value) <= 0):
+                raise ValueError(f'{engine_template_name}: recycle_ratios.{label} [Q] must be stated, positive and finite for a direct rating; got {value!r} ({DIRECT_CLARIFIER_POST_RATING_RULE})')
+        two_return_ras, mlr_ratio = (float(stated_ras), float(stated_mlr))
+        if clarifier:
+            effluent_tss_mg_l = _universal_target_float(design_targets, *CLARIFIER_EFFLUENT_TSS_KEYS)
+            if effluent_tss_mg_l is None or not math.isfinite(effluent_tss_mg_l) or effluent_tss_mg_l <= 0:
+                raise ValueError(f'{engine_template_name}: a clarifier rating holds its solids escape at a stated effluent TSS [mg/L] ({' / '.join(CLARIFIER_EFFLUENT_TSS_KEYS)}); got {effluent_tss_mg_l!r} ({DIRECT_CLARIFIER_POST_RATING_RULE})')
+    if two_return:
+        unbuilt = [key for key in DIRECT_TWO_RETURN_UNBUILT_DUTIES if template_config.get(key) is not None]
+        if unbuilt:
+            raise ValueError(f'{engine_template_name}: the direct two-return rating builds no alkalinity or chemical-P dosing unit; the stated duties {unbuilt} would not be applied (actions.DIRECT_TWO_RETURN_UNBUILT_DUTIES, {DIRECT_CLARIFIER_POST_RATING_RULE})')
+        stated_srt = _universal_target_float(design_targets, 'target_srt_days', 'srt_days', 'srt_d', 'srt')
+        if stated_srt is not None:
+            raise ValueError(f"{engine_template_name}: a direct rating at a stated waste_flow_m3_d takes no SRT target as well (target_srt_days {stated_srt!r} d would be one equation too many and is not bound here); the SRT is the rating's result, or hold it on the WAS flow: design_targets.waste_flow_hold (solver.was_hold.WAS_HOLD_RULE) ({DIRECT_CLARIFIER_POST_RATING_RULE})")
     try:
         import pyomo.environ as pyo
         from idaes.core import FlowsheetBlock
@@ -3753,6 +4402,19 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
     if recycle_ratio is None:
         recycle_ratio = float((template_config.get('recycle_ratios') or {}).get('ras') if isinstance(template_config.get('recycle_ratios'), dict) else 4.0)
     recycle_ratio = float(recycle_ratio)
+    recycle_bases: Dict[str, str] | None = None
+    anaerobic_recycle = 0.0
+    if uct:
+        stated_s = _universal_recycle_target(design_targets, 'ras')
+        stated_r = _universal_recycle_target(design_targets, 'anaerobic')
+        recycle_ratio, s_basis = (float(stated_s), 'stated') if stated_s is not None else _uct_s_recycle_default()
+        anaerobic_recycle = float(stated_r) if stated_r is not None else UCT_ANAEROBIC_RECYCLE_DEFAULT
+        recycle_bases = {'ras': s_basis, 'anaerobic': 'stated' if stated_r is not None else f'default: {UCT_ANAEROBIC_RECYCLE_DEFAULT} Q (actions.UCT_ANAEROBIC_RECYCLE_DEFAULT, owner ruling {UCT_ANAEROBIC_RECYCLE_RULING_ID})'}
+        for label, value in (('ras (s-return)', recycle_ratio), ('anaerobic (r-return)', anaerobic_recycle)):
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f'{UCT_MBR_TEMPLATE}: the {label} ratio must be positive and finite; got {value!r}')
+    if two_return:
+        recycle_ratio = two_return_ras
     qwas_m3_d = float(qwas_m3_d)
     if qwas_m3_d <= 0 or qwas_m3_d >= q_m3_d:
         report = _universal_infeasibility_report(model_family='ModifiedASM2D', solver_status='not_started', termination_condition='invalid_was_flow', message='waste_flow_m3_d must be positive and below feed flow for MBR rating.', remediation=['Provide a physically valid waste_flow_m3_d/Qwas_m3d.'], diagnostic_basis={'flow_m3_d': q_m3_d, 'waste_flow_m3_d': qwas_m3_d})
@@ -3760,6 +4422,13 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
     aerobic_only = engine_template_name == 'asm2d_mbr_aerobic'
     vanox = None if aerobic_only else float(template_config['anoxic_volume_m3'])
     vaer_total = float(template_config['aerobic_volume_m3'])
+    vana = float(template_config['anaerobic_volume_m3']) if uct else None
+    vdeox = float(template_config['deoxygenation_volume_m3']) if uct and template_config.get('deoxygenation_volume_m3') not in (None, 0, 0.0) else None
+    vpost = float(template_config['post_anoxic_volume_m3']) if post_anoxic else None
+    stated_reaeration = _stated_reaeration_volume(template_config.get('reaeration_volume_m3'))
+    if stated_reaeration is not None and (not post_anoxic):
+        raise ValueError(f'{engine_template_name}: a re-aeration zone follows a post-anoxic zone and this train has none; reaeration_volume_m3 {stated_reaeration!r} would be dropped ({POST_ANOXIC_REAERATION_RULE})')
+    vreaer = float(stated_reaeration) if post_anoxic and stated_reaeration is not None else None
     from watertap_engine_mcp.core.rating_geometry import RatingGeometryError, template_geometry, verify_live_geometry
     stage_volumes = design_targets.get('aerobic_stage_volumes_m3')
     if not isinstance(stage_volumes, list) or not stage_volumes:
@@ -3767,13 +4436,18 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
     aerobic_volumes = [float(value) for value in stage_volumes]
     geometry_contract = template_geometry(engine_template_name, template_config)
     membrane_tank = _membrane_tank_target(design_targets)
+    anoxic_oxygen = _anoxic_oxygen_target(design_targets)
+    if anoxic_oxygen is not None and aerobic_only:
+        raise ValueError(f'{ANOXIC_OXYGEN_TARGET} is stated but {engine_template_name} builds no anoxic zone')
     reaction_config = reaction_config_target(design_targets)
-    side_feeds = _side_feeds_target(design_targets, components, particulates, aerobic_only=aerobic_only)
+    side_feeds = _side_feeds_target(design_targets, components, particulates, aerobic_only=aerobic_only, two_return=two_return, post_anoxic=post_anoxic, uct_direct=uct and design_targets.get('process_balance_native_export') is not True)
+    if uct:
+        _uct_option_geometry(uct_options, membrane_tank=membrane_tank, vdeox=vdeox)
     q_in_m3_d = q_m3_d + sum((item['flow_m3_d'] for item in side_feeds))
     if membrane_tank is not None:
         tank_permeate_fraction = float(template_config.get('membrane_particulate_permeate_fraction') or 1e-07)
         membrane_tank['representation_m3'] = membrane_tank['volume_m3'] * (q_in_m3_d * (1.0 + recycle_ratio) * (1.0 - tank_permeate_fraction) / (q_in_m3_d * recycle_ratio + qwas_m3_d))
-    geometry_contract['native_geometry'] = [*(() if aerobic_only else ({'unit_id': 'Anoxic', 'unit_type': 'CSTR', 'var_name': 'volume[0]', 'value': vanox},)), *({'unit_id': f'Aerobic{index}', 'unit_type': 'CSTR_Injection', 'var_name': 'volume[0]', 'value': volume} for index, volume in enumerate(aerobic_volumes, 1)), *(({'unit_id': 'MembraneTank', 'unit_type': 'CSTR_Injection', 'var_name': 'volume[0]', 'value': membrane_tank['representation_m3'], 'stage_b_volume_m3': membrane_tank['volume_m3'], 'derivation': MEMBRANE_TANK_LIQUOR_EQUIVALENCE},) if membrane_tank is not None else ())]
+    geometry_contract['native_geometry'] = [*(({'unit_id': 'Anaerobic', 'unit_type': 'CSTR', 'var_name': 'volume[0]', 'value': vana},) if uct else ()), *(() if aerobic_only else ({'unit_id': 'Anoxic', 'unit_type': 'CSTR' if anoxic_oxygen is None else 'CSTR_Injection', 'var_name': 'volume[0]', 'value': vanox},)), *(({'unit_id': UCT_DEOXYGENATION_UNIT, 'unit_type': 'CSTR', 'var_name': 'volume[0]', 'value': vdeox},) if vdeox is not None else ()), *({'unit_id': f'Aerobic{index}', 'unit_type': 'CSTR_Injection', 'var_name': 'volume[0]', 'value': volume} for index, volume in enumerate(aerobic_volumes, 1)), *(({'unit_id': POST_ANOXIC_UNIT, 'unit_type': 'CSTR', 'var_name': 'volume[0]', 'value': vpost},) if vpost is not None else ()), *(({'unit_id': REAERATION_UNIT, 'unit_type': 'CSTR_Injection', 'var_name': 'volume[0]', 'value': vreaer},) if vreaer is not None else ()), *(({'unit_id': 'MembraneTank', 'unit_type': 'CSTR_Injection', 'var_name': 'volume[0]', 'value': membrane_tank['representation_m3'], 'stage_b_volume_m3': membrane_tank['volume_m3'], 'derivation': MEMBRANE_TANK_LIQUOR_EQUIVALENCE},) if membrane_tank is not None else ())]
     if design_targets.get('process_balance_native_export') is True:
         supplied_feed = template_config.get('feed_conc_kg_m3') or {}
         if set(supplied_feed) != set(components):
@@ -3783,7 +4457,16 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
             raise ValueError('native process-balance feed concentrations must be finite and nonnegative')
     else:
         feed_conc = {component: max(float((template_config.get('feed_conc_kg_m3') or {}).get(component, 1e-09)), 1e-09) for component in components}
+        if uct_start in ('walk_route', 'pinned'):
+            for pool, value in _uct_stated_feed_pools(design_targets).items():
+                feed_conc[pool] = value
+            fed = sorted((pool for pool in PLANT_STATE_START_SEEDED_POOLS if feed_conc[pool] > 0.0))
+            if uct_start == 'pinned' and fed:
+                raise ValueError(f"{UCT_EBPR_START_TARGET}=pinned: the feed carries PAO pools {fed}, so a zero-PAO state is not its steady state; rate it by the walk's route ({UCT_DIRECT_WALK_ROUTE_RULE})")
     temperature_k = float(template_config.get('feed_temperature_K') or 308.15)
+    uct_pao_screen: Dict[str, Any] | None = None
+    if uct_start in ('walk_route', 'pinned'):
+        raise ValueError(f'{UCT_EBPR_START_TARGET}={uct_start}: the PAO temperature screen and EBPR admission a direct {UCT_MBR_TEMPLATE} rating reaches its PAO state by are house design logic excluded from the public release')
     pressure_pa = float(template_config.get('feed_pressure_Pa') or 101325.0)
     do_kg_m3 = float(template_config.get('target_do_mg_l') or 2.0) / 1000.0
     _phases = _run_timing.Phases('native', category='a')
@@ -3795,23 +4478,49 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
     fix_parameters([m.fs.props], template_config.get('property_parameter_fixes') or {}, where=f'{engine_template_name} direct rating (m.fs.props)', label='property')
     fix_reaction_parameters([m.fs.rxn], template_config.get('reaction_parameter_fixes') or {}, where=f'{engine_template_name} direct rating (m.fs.rxn)')
     m.fs.FeedWater = Feed(property_package=m.fs.props)
-    m.fs.MX1 = Mixer(property_package=m.fs.props, inlet_list=['feed_water', 'recycle'], momentum_mixing_type=MomentumMixingType.equality)
+    m.fs.MX1 = Mixer(property_package=m.fs.props, inlet_list=['feed_water', *(() if ras_to_aerobic else ('recycle',)), *(('internal_recycle',) if two_return else ())], momentum_mixing_type=MomentumMixingType.equality)
+    if uct:
+        m.fs.Anaerobic = CSTR(property_package=m.fs.props, reaction_package=m.fs.rxn)
+        m.fs.MX2 = Mixer(property_package=m.fs.props, inlet_list=['anaerobic', *(() if uct_ras_to_aerobic else ('recycle',)), *(('internal_recycle',) if uct_mlr else ())], momentum_mixing_type=MomentumMixingType.equality)
     if not aerobic_only:
-        m.fs.Anoxic = CSTR(property_package=m.fs.props, reaction_package=m.fs.rxn)
+        m.fs.Anoxic = _build_anoxic_reactor(m.fs, anoxic_oxygen)
+    if uct:
+        m.fs.AXSplit = Separator(property_package=m.fs.props, outlet_list=['forward', 'recycle'])
+        m.fs.ANRPressure = PressureChanger(property_package=m.fs.props)
     aerobic_units = []
     for index, _volume in enumerate(aerobic_volumes, start=1):
         unit = CSTR_Injection(property_package=m.fs.props, reaction_package=m.fs.rxn)
         setattr(m.fs, f'Aerobic{index}', unit)
         aerobic_units.append(unit)
-    reactors = aerobic_units if aerobic_only else [m.fs.Anoxic, *aerobic_units]
+    reactors = aerobic_units if aerobic_only else [*((m.fs.Anaerobic,) if uct else ()), m.fs.Anoxic, *aerobic_units]
+    if ras_to_aerobic or uct_ras_to_aerobic:
+        setattr(m.fs, RAS_MIXER_UNIT, Mixer(property_package=m.fs.props, inlet_list=['upstream', 'recycle'], momentum_mixing_type=MomentumMixingType.equality))
+    if two_return or uct_mlr:
+        m.fs.MLRSplit = Separator(property_package=m.fs.props, outlet_list=['forward', 'internal_recycle'])
+        m.fs.MLRPressure = PressureChanger(property_package=m.fs.props)
+    if vpost is not None:
+        setattr(m.fs, POST_ANOXIC_UNIT, CSTR(property_package=m.fs.props, reaction_package=m.fs.rxn))
+        reactors = [*reactors, getattr(m.fs, POST_ANOXIC_UNIT)]
+    reaeration_unit = None
+    if vreaer is not None:
+        reaeration_unit = CSTR_Injection(property_package=m.fs.props, reaction_package=m.fs.rxn)
+        setattr(m.fs, REAERATION_UNIT, reaeration_unit)
+        reactors = [*reactors, reaeration_unit]
     if membrane_tank is not None:
         m.fs.MembraneTank = CSTR_Injection(property_package=m.fs.props, reaction_package=m.fs.rxn, has_aeration=True)
         reactors = [*reactors, m.fs.MembraneTank]
-    aerated_units = [*aerobic_units, *((m.fs.MembraneTank,) if membrane_tank is not None else ())]
+    if vdeox is not None:
+        setattr(m.fs, UCT_DEOXYGENATION_UNIT, CSTR(property_package=m.fs.props, reaction_package=m.fs.rxn))
+        reactors = [*reactors, getattr(m.fs, UCT_DEOXYGENATION_UNIT)]
+    tear_unit = m.fs.Anoxic if uct else aerobic_units[0] if ras_to_aerobic else reactors[0]
+    aerated_units = [*aerobic_units, *((reaeration_unit,) if reaeration_unit is not None else ()), *((m.fs.MembraneTank,) if membrane_tank is not None else ())]
     reaction_config_record = apply_reaction_config(m.fs.rxn, reactors, reaction_config)
+    growth_n_source_built = growth_n_source_record(m.fs.rxn, reactors)
     if kinetics_record is not None:
         kinetics_record['built_reaction_parameters'] = built_reaction_parameters(m.fs.rxn)
-    m.fs.MBR = Separator(property_package=m.fs.props, outlet_list=['permeate', 'retentate'], split_basis=SplittingType.componentFlow)
+    treated_outlet, solids_outlet = ('effluent', 'underflow') if clarifier else ('permeate', 'retentate')
+    separator = Separator(property_package=m.fs.props, outlet_list=[treated_outlet, solids_outlet], split_basis=SplittingType.componentFlow)
+    setattr(m.fs, 'Clarifier' if clarifier else 'MBR', separator)
     m.fs.SludgeSplitter = Separator(property_package=m.fs.props, outlet_list=['waste', 'recycle'])
     m.fs.RASPressure = PressureChanger(property_package=m.fs.props)
     m.fs.TreatedEffluent = Product(property_package=m.fs.props)
@@ -3821,7 +4530,7 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
         name = item['role'].capitalize()
         setattr(m.fs, f'SideFeed{name}', Feed(property_package=m.fs.props))
         setattr(m.fs, f'SideMixer{name}', Mixer(property_package=m.fs.props, inlet_list=['upstream', 'side'], momentum_mixing_type=MomentumMixingType.equality))
-        side_units.append({**item, 'feed': getattr(m.fs, f'SideFeed{name}'), 'mixer': getattr(m.fs, f'SideMixer{name}'), 'into': aerobic_units[0] if item['role'] == 'aerobic' else m.fs.MembraneTank if membrane_tank is not None else None})
+        side_units.append({**item, 'feed': getattr(m.fs, f'SideFeed{name}'), 'mixer': getattr(m.fs, f'SideMixer{name}'), 'into': aerobic_units[0] if item['role'] == 'aerobic' else m.fs.Anoxic if item['role'] == 'anoxic' else getattr(m.fs, POST_ANOXIC_UNIT) if item['role'] == 'post_anoxic' else m.fs.MembraneTank if membrane_tank is not None else None})
     m.native_side_feeds = side_units
     side_mixer = {item['role']: item['mixer'] for item in side_units}
 
@@ -3835,24 +4544,67 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
         setattr(m.fs, f'{name}s', Arc(source=mixer.outlet, destination=destination))
     m.fs.a01 = Arc(source=m.fs.FeedWater.outlet, destination=m.fs.MX1.feed_water)
     m.fs.a02 = Arc(source=m.fs.MX1.outlet, destination=reactors[0].inlet)
-    if not aerobic_only:
+    if uct:
+        arc('a02a', m.fs.Anaerobic.outlet, m.fs.MX2.anaerobic, 'anoxic')
+        m.fs.a02t = Arc(source=m.fs.MX2.outlet, destination=m.fs.Anoxic.inlet)
+        m.fs.a02x = Arc(source=m.fs.Anoxic.outlet, destination=m.fs.AXSplit.inlet)
+        m.fs.a10 = Arc(source=m.fs.AXSplit.recycle, destination=m.fs.ANRPressure.inlet)
+        m.fs.a11 = Arc(source=m.fs.ANRPressure.outlet, destination=m.fs.MX1.recycle)
+        if uct_ras_to_aerobic:
+            m.fs.a03 = Arc(source=m.fs.AXSplit.forward, destination=getattr(m.fs, RAS_MIXER_UNIT).upstream)
+            m.fs.a03r = Arc(source=getattr(m.fs, RAS_MIXER_UNIT).outlet, destination=aerobic_units[0].inlet)
+        else:
+            arc('a03', m.fs.AXSplit.forward, aerobic_units[0].inlet, 'aerobic')
+    elif ras_to_aerobic:
+        m.fs.a03 = Arc(source=m.fs.Anoxic.outlet, destination=getattr(m.fs, RAS_MIXER_UNIT).upstream)
+        arc('a03r', getattr(m.fs, RAS_MIXER_UNIT).outlet, aerobic_units[0].inlet, 'aerobic')
+    elif not aerobic_only:
         arc('a03', m.fs.Anoxic.outlet, aerobic_units[0].inlet, 'aerobic')
     for index in range(len(aerobic_units) - 1):
         setattr(m.fs, f'a_aerobic_{index}', Arc(source=aerobic_units[index].outlet, destination=aerobic_units[index + 1].inlet))
-    if membrane_tank is None:
+    if two_return:
+        m.fs.a04x = Arc(source=aerobic_units[-1].outlet, destination=m.fs.MLRSplit.inlet)
+        from watertap_engine_mcp.solver.ebpr_steady_state import record_mlr_source
+        record_mlr_source(m, aerobic_units[-1])
+        m.fs.a_mlr = Arc(source=m.fs.MLRSplit.internal_recycle, destination=m.fs.MLRPressure.inlet)
+        m.fs.a_mlr_return = Arc(source=m.fs.MLRPressure.outlet, destination=m.fs.MX1.internal_recycle)
+        train_end = m.fs.MembraneTank.inlet if membrane_tank is not None else separator.inlet
+        if vpost is not None:
+            arc('a04p', m.fs.MLRSplit.forward, getattr(m.fs, POST_ANOXIC_UNIT).inlet, 'post_anoxic')
+            if reaeration_unit is not None:
+                m.fs.a04r = Arc(source=getattr(m.fs, POST_ANOXIC_UNIT).outlet, destination=reaeration_unit.inlet)
+                m.fs.a04 = Arc(source=reaeration_unit.outlet, destination=train_end)
+            else:
+                m.fs.a04 = Arc(source=getattr(m.fs, POST_ANOXIC_UNIT).outlet, destination=train_end)
+        else:
+            m.fs.a04 = Arc(source=m.fs.MLRSplit.forward, destination=train_end)
+        if membrane_tank is not None:
+            m.fs.a04m = Arc(source=m.fs.MembraneTank.outlet, destination=separator.inlet)
+    elif uct_mlr:
+        m.fs.a04x = Arc(source=aerobic_units[-1].outlet, destination=m.fs.MLRSplit.inlet)
+        m.fs.a_mlr = Arc(source=m.fs.MLRSplit.internal_recycle, destination=m.fs.MLRPressure.inlet)
+        m.fs.a_mlr_return = Arc(source=m.fs.MLRPressure.outlet, destination=m.fs.MX2.internal_recycle)
+        m.fs.a04 = Arc(source=m.fs.MLRSplit.forward, destination=m.fs.MembraneTank.inlet)
+        m.fs.a04m = Arc(source=m.fs.MembraneTank.outlet, destination=m.fs.MBR.inlet)
+    elif membrane_tank is None:
         arc('a04', aerobic_units[-1].outlet, m.fs.MBR.inlet, 'mbr')
     else:
         arc('a04', aerobic_units[-1].outlet, m.fs.MembraneTank.inlet, 'mbr')
         m.fs.a04m = Arc(source=m.fs.MembraneTank.outlet, destination=m.fs.MBR.inlet)
     for item in side_units:
         setattr(m.fs, f'a_side_{item['role']}', Arc(source=item['feed'].outlet, destination=item['mixer'].side))
-    m.fs.a05 = Arc(source=m.fs.MBR.permeate, destination=m.fs.TreatedEffluent.inlet)
-    m.fs.a06 = Arc(source=m.fs.MBR.retentate, destination=m.fs.SludgeSplitter.inlet)
+    m.fs.a05 = Arc(source=getattr(separator, treated_outlet), destination=m.fs.TreatedEffluent.inlet)
+    m.fs.a06 = Arc(source=getattr(separator, solids_outlet), destination=m.fs.SludgeSplitter.inlet)
     m.fs.a07 = Arc(source=m.fs.SludgeSplitter.waste, destination=m.fs.WAS.inlet)
-    m.fs.a08 = Arc(source=m.fs.SludgeSplitter.recycle, destination=m.fs.RASPressure.inlet)
-    m.fs.a09 = Arc(source=m.fs.RASPressure.outlet, destination=m.fs.MX1.recycle)
+    if vdeox is not None:
+        m.fs.a08 = Arc(source=m.fs.SludgeSplitter.recycle, destination=getattr(m.fs, UCT_DEOXYGENATION_UNIT).inlet)
+        m.fs.a08d = Arc(source=getattr(m.fs, UCT_DEOXYGENATION_UNIT).outlet, destination=m.fs.RASPressure.inlet)
+    else:
+        m.fs.a08 = Arc(source=m.fs.SludgeSplitter.recycle, destination=m.fs.RASPressure.inlet)
+    ras_mixer = (getattr(m.fs, RAS_MIXER_UNIT) if uct_ras_to_aerobic else m.fs.MX2) if uct else getattr(m.fs, RAS_MIXER_UNIT) if ras_to_aerobic else m.fs.MX1
+    m.fs.a09 = Arc(source=m.fs.RASPressure.outlet, destination=ras_mixer.recycle)
     pyo.TransformationFactory('network.expand_arcs').apply_to(m)
-    for unit in aerobic_units:
+    for unit in [*aerobic_units, *((reaeration_unit,) if reaeration_unit is not None else ())]:
         for component in m.fs.props.component_list:
             if component != 'S_O2':
                 unit.injection[:, :, component].fix(0)
@@ -3870,6 +4622,16 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
             item['feed'].conc_mass_comp[0, component].fix(item['conc_kg_m3'][component])
     if not aerobic_only:
         m.fs.Anoxic.volume.fix(vanox)
+    if anoxic_oxygen is not None:
+        _aerate_anoxic_reactor(m.fs.Anoxic, anoxic_oxygen, m.fs.props.component_list)
+    if uct:
+        m.fs.Anaerobic.volume.fix(vana)
+    if vdeox is not None:
+        getattr(m.fs, UCT_DEOXYGENATION_UNIT).volume.fix(vdeox)
+    if vpost is not None:
+        getattr(m.fs, POST_ANOXIC_UNIT).volume.fix(vpost)
+    if reaeration_unit is not None:
+        reaeration_unit.volume.fix(vreaer)
     for unit, volume in zip(aerobic_units, aerobic_volumes):
         unit.volume.fix(volume)
     if membrane_tank is not None:
@@ -3883,18 +4645,95 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
     q_mbr = q_in_m3_d * (1.0 + recycle_ratio)
     q_perm = q_in_m3_d - qwas_m3_d
     soluble_split = q_perm / q_mbr
-    particulate_split = float(template_config.get('membrane_particulate_permeate_fraction') or 1e-07)
+    particulate_split = None if clarifier else float(template_config.get('membrane_particulate_permeate_fraction') or 1e-07)
     for component in m.fs.props.component_list:
         if component in particulates:
-            m.fs.MBR.split_fraction[0, 'permeate', component].fix(particulate_split)
+            if not clarifier:
+                separator.split_fraction[0, treated_outlet, component].fix(particulate_split)
         else:
-            m.fs.MBR.split_fraction[0, 'permeate', component].fix(soluble_split)
+            separator.split_fraction[0, treated_outlet, component].fix(soluble_split)
+    escape_rows: List[Any] = []
+    if clarifier:
+        lead = particulates[0]
+        m.fs.clarifier_escape_link = pyo.Constraint(particulates[1:], rule=lambda b, c: separator.split_fraction[0.0, treated_outlet, c] == separator.split_fraction[0.0, treated_outlet, lead])
+        effluent_state = getattr(separator, f'{treated_outlet}_state')[0.0]
+        m.fs.clarifier_effluent_tss = pyo.Constraint(expr=sum((effluent_state.conc_mass_comp[c] for c in particulates)) == effluent_tss_mg_l / 1000.0 * cod_to_vss)
+        escape_rows = [m.fs.clarifier_escape_link, m.fs.clarifier_effluent_tss]
+        iscale.set_scaling_factor(m.fs.clarifier_effluent_tss, 10.0)
+        for row in m.fs.clarifier_escape_link.values():
+            iscale.set_scaling_factor(row, 100.0)
+    if two_return:
+        m.fs.MLRSplit.split_fraction[:, 'internal_recycle'].fix(_mlr_split_fraction(upstream_flow_m3_d=q_m3_d + sum((item['flow_m3_d'] for item in side_feeds if item['role'] != 'post_anoxic')), inflow_m3_d=q_in_m3_d, ras_ratio=recycle_ratio, mlr_ratio=mlr_ratio))
+        m.fs.MLRPressure.outlet.pressure.fix(pressure_pa)
+        m.fs.MX1.pressure_equality_constraints[0.0, 2 if ras_to_aerobic else 3].deactivate()
     q_ret = q_in_m3_d * recycle_ratio + qwas_m3_d
     m.fs.SludgeSplitter.split_fraction[:, 'recycle'].fix(q_in_m3_d * recycle_ratio / q_ret)
     m.fs.RASPressure.outlet.pressure.fix(pressure_pa)
     m.fs.MX1.pressure_equality_constraints[0.0, 2].deactivate()
+    if ras_to_aerobic or uct_ras_to_aerobic:
+        getattr(m.fs, RAS_MIXER_UNIT).pressure_equality_constraints[0.0, 2].deactivate()
     for item in side_units:
         item['mixer'].pressure_equality_constraints[0.0, 2].deactivate()
+    if uct:
+        anoxic_out_m3_d = q_in_m3_d * (1.0 + anaerobic_recycle + mlr_ratio + (0.0 if uct_ras_to_aerobic else recycle_ratio))
+        m.fs.AXSplit.split_fraction[:, 'recycle'].fix(anaerobic_recycle * q_in_m3_d / anoxic_out_m3_d)
+        m.fs.ANRPressure.outlet.pressure.fix(pressure_pa)
+        m.fs.MX2.pressure_equality_constraints[0.0, 2].deactivate()
+        if uct_mlr:
+            m.fs.MLRSplit.split_fraction[:, 'internal_recycle'].fix(_mlr_split_fraction(upstream_flow_m3_d=q_in_m3_d, inflow_m3_d=q_in_m3_d, ras_ratio=recycle_ratio, mlr_ratio=mlr_ratio))
+            m.fs.MLRPressure.outlet.pressure.fix(pressure_pa)
+            if not uct_ras_to_aerobic:
+                m.fs.MX2.pressure_equality_constraints[0.0, 3].deactivate()
+
+        def reactor_links(component: str) -> List[Tuple[int, int, float]]:
+            """(source, destination, fraction of the source's outflow of ``component``) between the reactors: the
+            train's transport for the nitrifier invasion test (solver.nitrifier_invasion.autotroph_invasion) and the
+            train dynamics the PAO branch settles (solver.ebpr_steady_state.TrainDynamics)."""
+            index = {unit.local_name: position for position, unit in enumerate(reactors)}
+            r_fraction = float(pyo.value(m.fs.AXSplit.split_fraction[0.0, 'recycle']))
+            returned = (1.0 - float(pyo.value(m.fs.MBR.split_fraction[0.0, 'permeate', component]))) * float(pyo.value(m.fs.SludgeSplitter.split_fraction[0.0, 'recycle']))
+            forward = [unit.local_name for unit in aerobic_units] + (['MembraneTank'] if membrane_tank is not None else [])
+            last_aerobic = aerobic_units[-1].local_name
+            mlr_fraction = float(pyo.value(m.fs.MLRSplit.split_fraction[0.0, 'internal_recycle'])) if uct_mlr else 0.0
+            links = [(index['Anaerobic'], index['Anoxic'], 1.0), (index['Anoxic'], index['Anaerobic'], r_fraction), (index['Anoxic'], index[forward[0]], 1.0 - r_fraction)]
+            links += [(index[a], index[b], 1.0 - mlr_fraction if a == last_aerobic else 1.0) for a, b in zip(forward, forward[1:])]
+            if uct_mlr:
+                links.append((index[last_aerobic], index['Anoxic'], mlr_fraction))
+            s_into = aerobic_units[0].local_name if uct_ras_to_aerobic else 'Anoxic'
+            if vdeox is not None:
+                links += [(index[forward[-1]], index[UCT_DEOXYGENATION_UNIT], returned), (index[UCT_DEOXYGENATION_UNIT], index['Anoxic'], 1.0)]
+            else:
+                links.append((index[forward[-1]], index[s_into], returned))
+            return links
+        m.reactor_links = reactor_links
+        _uct_index = {unit.local_name: position for position, unit in enumerate(reactors)}
+        _uct_forward = [unit.local_name for unit in aerobic_units] + (['MembraneTank'] if membrane_tank is not None else [])
+        m.reactor_return_link = (_uct_index[_uct_forward[-1]], _uct_index[UCT_DEOXYGENATION_UNIT if vdeox is not None else aerobic_units[0].local_name if uct_ras_to_aerobic else 'Anoxic'])
+    if two_return:
+
+        def two_return_links(component: str) -> List[Tuple[int, int, float]]:
+            """DIRECT_CLARIFIER_POST_RATING_RULE: the train's transport for the nitrifier invasion test
+            (solver.nitrifier_invasion.LINKS_BEFORE_MBR_SPLIT_RULE): anoxic -> aerobic stages; the last aerobic
+            stage's MLR back to the anoxic inlet, its forward to the post-anoxic zone where there is one; the
+            separator's returned fraction (1 - escape) x the RAS split from the last reactor to the anoxic inlet, or to
+            the first aerobic stage's where the RAS enters the aerobic zone (MBR_RETURN_TO_AERATION_RULE)."""
+            mlr_fraction = float(pyo.value(m.fs.MLRSplit.split_fraction[0.0, 'internal_recycle']))
+            returned = (1.0 - float(pyo.value(separator.split_fraction[0.0, treated_outlet, component]))) * float(pyo.value(m.fs.SludgeSplitter.split_fraction[0.0, 'recycle']))
+            last_aerobic = len(aerobic_units)
+            links = [(index, index + 1, 1.0) for index in range(last_aerobic)]
+            links.append((last_aerobic, 0, mlr_fraction))
+            tail = list(range(last_aerobic + 1, len(reactors)))
+            if tail:
+                links.append((last_aerobic, tail[0], 1.0 - mlr_fraction))
+                links += [(a, b, 1.0) for a, b in zip(tail, tail[1:])]
+                links.append((tail[-1], ras_into, returned))
+            else:
+                links.append((last_aerobic, ras_into, (1.0 - mlr_fraction) * returned))
+            return links
+        ras_into = next((k for k, unit in enumerate(reactors) if unit is aerobic_units[0])) if ras_to_aerobic else 0
+        if ras_to_aerobic:
+            m.ras_return_reactor_index = ras_into
+        m.reactor_links = two_return_links
     boundary_blocks = [m.fs.FeedWater.properties[0.0], m.fs.MX1.feed_water_state[0.0], *(block for item in side_units for block in (item['feed'].properties[0.0], item['mixer'].side_state[0.0]))]
     pin_record: Dict[str, Any] | None = None
     pinned_rows: List[Any] = []
@@ -3928,6 +4767,9 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
                 pass
     iscale.calculate_scaling_factors(m)
     dof = degrees_of_freedom(m)
+    if escape_rows:
+        for row in escape_rows:
+            row.deactivate()
     seq = SequentialDecomposition()
     seq.options.select_tear_method = 'heuristic'
     seq.options.tear_method = 'Direct'
@@ -3939,55 +4781,121 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
     start_guess = constant_start_guess
     aerobic_start_state: Dict[str, Any] | None = None
     initial_point: Dict[str, Any] | None = None
-    if native_export:
-        if initial_start == CONSTANT_START:
-            initial_point = {'start': CONSTANT_START, 'reason': 'fallback: the plant-state start did not reach an optimal base solve'}
+    from watertap_engine_mcp.solver.rating_start_ladder import RATING_START_LADDER_RULE, fallback_initial_point as ladder_fallback_initial_point, first_start as ladder_first_start, next_start as ladder_next_start
+    start_ladder = not (native_export or uct)
+
+    def form_plant_state_start() -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+        return _modified_asm2d_plant_state_start(reaction_params=m.fs.rxn, components=components, particulates=particulates, feed_conc_kg_m3=feed_conc if not side_units else {c: (q_m3_d * feed_conc[c] + sum((s['flow_m3_d'] * s['conc_kg_m3'][c] for s in side_units))) / q_in_m3_d for c in components}, feed_flow_m3_d=q_in_m3_d, recycle_ratio=recycle_ratio, waste_flow_m3_d=qwas_m3_d, anoxic_volume_m3=vanox, aerobic_volumes_m3=aerobic_volumes, aerobic_only=aerobic_only, do_setpoint_kg_m3=do_kg_m3, particulate_permeate_fraction=0.0 if clarifier else particulate_split, temperature_k=temperature_k, pressure_pa=pressure_pa, mlr_ratio=mlr_ratio, post_anoxic_volume_m3=(vpost or 0.0) + (vreaer or 0.0), effluent_solids_kg_cod_m3=effluent_tss_mg_l / 1000.0 * cod_to_vss if clarifier else None, seeded_pool_guess_kg_m3={component: PLANT_STATE_START_POOL_SEED_KG_M3 for component in PLANT_STATE_START_SEEDED_POOLS}, uct={'anaerobic_volume_m3': vana, 'anaerobic_recycle_ratio': anaerobic_recycle, 'return_volume_m3': vdeox or 0.0} if uct else None)
+    warm_holder = DIRECT_RATING_WARM_START.get()
+    warm_build = None if warm_holder is None else (_neighbour_warm_structure(m, engine_template=engine_template_name, aerobic_stages=len(aerobic_units)), {var.name for var in m.component_data_objects(pyo.Var, descend_into=True)})
+    warm_snapshot: Dict[str, Any] | None = None
+    warm_record: Dict[str, Any] | None = None
+    if warm_holder is not None and initial_start is None and (not default_solver_unit_initialisation) and (prior_solve_attempts is None):
+        warm_holder['solved'] = None
+        warm_label, warm_snapshot, free_count = _neighbour_warm_snapshot(m, warm_holder, warm_build[0])
+        warm_record = {'waste_flow_m3_d': qwas_m3_d, 'neighbour': warm_label, 'applied': warm_snapshot is not None, 'free_variables': free_count}
+        warm_holder.setdefault('evaluations', []).append(warm_record)
+    fallback_point = ladder_fallback_initial_point(ladder=start_ladder, initial_start=initial_start)
+    if warm_snapshot is not None:
+        start_used = NEIGHBOUR_WARM_START
+        initial_point = {'start': NEIGHBOUR_WARM_START, 'neighbour': warm_record['neighbour'], 'rule': 'watertap_engine_mcp.utils.solve_case_list.NEIGHBOUR_WARM_START_RULE'}
+    elif fallback_point is not None:
+        initial_point = fallback_point
+    elif ladder_first_start(ladder=start_ladder, initial_start=initial_start) == PLANT_STATE_START:
+        try:
+            start_guess, aerobic_start_state, initial_point = form_plant_state_start()
+            start_used = PLANT_STATE_START
+            if start_ladder:
+                initial_point = {**initial_point, 'ladder': RATING_START_LADDER_RULE}
+            if default_solver_unit_initialisation:
+                initial_point = {**initial_point, 'unit_initialisation': PLANT_STATE_START_DEFAULT_SOLVER_RETRY}
+        except _PlantStateStartNotFormed as exc:
+            initial_point = {'start': CONSTANT_START, 'reason': f'the plant-state start could not be formed: {exc}'}
+    base_phase = BASE_PHASE_BY_START[start_used] if not start_ladder or initial_start is not None or warm_snapshot is not None else 'base'
+    seq.set_guesses_for(tear_unit.inlet, start_guess)
+    if uct:
+        if uct_ras_to_aerobic:
+            seq.set_guesses_for(aerobic_units[0].inlet, start_guess)
+            seq.set_tear_set([m.fs.a02t, m.fs.a03r])
         else:
-            try:
-                start_guess, aerobic_start_state, initial_point = _modified_asm2d_plant_state_start(reaction_params=m.fs.rxn, components=components, particulates=particulates, feed_conc_kg_m3=feed_conc if not side_units else {c: (q_m3_d * feed_conc[c] + sum((s['flow_m3_d'] * s['conc_kg_m3'][c] for s in side_units))) / q_in_m3_d for c in components}, feed_flow_m3_d=q_in_m3_d, recycle_ratio=recycle_ratio, waste_flow_m3_d=qwas_m3_d, anoxic_volume_m3=vanox, aerobic_volumes_m3=aerobic_volumes, aerobic_only=aerobic_only, do_setpoint_kg_m3=do_kg_m3, particulate_permeate_fraction=particulate_split, temperature_k=temperature_k, pressure_pa=pressure_pa, seeded_pool_guess_kg_m3={component: PLANT_STATE_START_POOL_SEED_KG_M3 for component in PLANT_STATE_START_SEEDED_POOLS})
-                start_used = PLANT_STATE_START
-                if default_solver_unit_initialisation:
-                    initial_point = {**initial_point, 'unit_initialisation': PLANT_STATE_START_DEFAULT_SOLVER_RETRY}
-            except _PlantStateStartNotFormed as exc:
-                initial_point = {'start': CONSTANT_START, 'reason': f'the plant-state start could not be formed: {exc}'}
-    base_phase = BASE_PHASE_BY_START[start_used] if native_export else 'base'
-    seq.set_guesses_for(reactors[0].inlet, start_guess)
-    if side_units:
+            seq.set_tear_set([m.fs.a02t])
+    elif ras_to_aerobic:
+        seq.set_tear_set([m.fs.a03r])
+    elif side_units or two_return:
         seq.set_tear_set([m.fs.a02])
+    escape_record: Dict[str, Any] | None = None
+    if clarifier:
+        start_solids = aerobic_start_state['conc_mass_comp'] if aerobic_start_state is not None else {c: start_guess['conc_mass_comp'][0, c] for c in particulates}
+        basin_solids = sum((float(start_solids[c]) for c in particulates))
+        escape0 = min(max(effluent_tss_mg_l / 1000.0 * cod_to_vss * q_perm / (q_mbr * basin_solids), 1e-06), 0.5)
+        for component in particulates:
+            separator.split_fraction[0, treated_outlet, component].fix(escape0)
+        escape_record = {'effluent_tss_stated_mg_L': effluent_tss_mg_l, 'initialisation_escape_fraction': escape0, 'basis': DIRECT_CLARIFIER_POST_RATING_RULE}
+    anoxic_unit = None if aerobic_only else getattr(m.fs, 'Anoxic', None)
+
+    def reactor_start_state(unit: Any) -> Dict[str, Any] | None:
+        if aerobic_start_state is None:
+            return None
+        if any((unit is aerobic for aerobic in aerobic_units)):
+            return aerobic_start_state
+        if anoxic_unit is not None and unit is anoxic_unit:
+            return _anoxic_unit_start_state(unit, aerobic_start_state)
+        return None
 
     def initialize_unit(unit: Any) -> None:
         if aerobic_start_state is not None and default_solver_unit_initialisation:
-            if any((unit is aerobic for aerobic in aerobic_units)):
-                unit.initialize(state_args=aerobic_start_state, outlvl=idaeslog.WARNING, optarg={'bound_push': 0.01, 'linear_solver': 'ma27'})
+            start_state = reactor_start_state(unit)
+            if start_state is not None:
+                unit.initialize(state_args=start_state, outlvl=idaeslog.WARNING, optarg={'bound_push': 0.01, 'linear_solver': 'ma27'})
                 return
             unit.initialize(outlvl=idaeslog.WARNING, optarg={'bound_push': 0.01, 'linear_solver': 'ma27'})
             return
         if aerobic_start_state is not None and any((unit is reactor for reactor in reactors)):
-            unit.initialize(state_args=aerobic_start_state if any((unit is aerobic for aerobic in aerobic_units)) else None, outlvl=idaeslog.WARNING, solver=PLANT_STATE_START_UNIT_SOLVER, optarg={'bound_push': 0.01, 'linear_solver': 'ma27'})
+            unit.initialize(state_args=reactor_start_state(unit), outlvl=idaeslog.WARNING, solver=PLANT_STATE_START_UNIT_SOLVER, optarg={'bound_push': 0.01, 'linear_solver': 'ma27'})
             return
         unit.initialize(outlvl=idaeslog.WARNING, optarg={'bound_push': 0.01, 'linear_solver': 'ma27'})
     native_failure_message = None
     native_log_path = STORAGE_DIR / f'native-biology-{uuid.uuid4().hex}.log' if design_targets.get('process_balance_native_export') is True else None
     native_solve_kwargs = {'logfile': str(native_log_path)} if native_log_path is not None else {}
     base_solver_options = {'linear_solver': 'ma27', 'max_iter': int(_universal_target_float(design_targets, 'max_iter', 'solver_max_iter') or 600), 'tol': float(_universal_target_float(design_targets, 'tol', 'solver_tol') or 1e-06)}
-    if start_used == PLANT_STATE_START:
+    if start_used in (PLANT_STATE_START, NEIGHBOUR_WARM_START):
         base_solver_options.update({'bound_push': PLANT_STATE_START_BOUND_PUSH, 'bound_frac': PLANT_STATE_START_BOUND_PUSH})
     native_polish_options = {'tol': 1e-09, 'constr_viol_tol': 1e-11, 'acceptable_tol': 1e-09, 'acceptable_constr_viol_tol': 1e-11, 'mu_strategy': 'adaptive', 'bound_relax_factor': 0, 'honor_original_bounds': 'yes', 'bound_push': 1e-12, 'bound_frac': 1e-12}
     nitrifier_recovery: Dict[str, Any] | None = None
+    pao_branch: Dict[str, Any] | None = None
+    ebpr_stability_record: Dict[str, Any] | None = None
+    uct_start_record: Dict[str, Any] | None = None
+    uct_refusal: str | None = None
     solve_attempts: List[Dict[str, Any]] = list(prior_solve_attempts or [])
     base_converged = False
     base_recorded = False
-    from watertap_engine_mcp.solver.strict_polish import WARM_START_OPTIONS, capture_multipliers, clear_warm_start, declare_multiplier_import, export_warm_start, row_resolution_audit, solve_attempt_record
+    from watertap_engine_mcp.solver.strict_polish import UNSCALED_POLISH_OPTIONS, capture_multipliers, clear_warm_start, declare_multiplier_import, export_warm_start, base_retry, polish_plan as strict_polish_plan, strict_optimal_exit, row_resolution_audit, solve_attempt_record
     try:
         _phases.enter('initialisation', start=start_used)
-        seq.run(m, initialize_unit)
+        if warm_snapshot is None:
+            seq.run(m, initialize_unit)
         if start_used == PLANT_STATE_START:
             from idaes.core.util.initialization import propagate_state as propagate_to_product
             for product_arc in (m.fs.a05, m.fs.a07):
                 propagate_to_product(arc=product_arc)
         m.fs.MX1.pressure_equality_constraints[0.0, 2].deactivate()
+        if ras_to_aerobic or uct_ras_to_aerobic:
+            getattr(m.fs, RAS_MIXER_UNIT).pressure_equality_constraints[0.0, 2].deactivate()
+        elif two_return:
+            m.fs.MX1.pressure_equality_constraints[0.0, 3].deactivate()
+        if escape_rows:
+            for component in particulates:
+                separator.split_fraction[0, treated_outlet, component].unfix()
+            for row in escape_rows:
+                row.activate()
+        if uct:
+            m.fs.MX2.pressure_equality_constraints[0.0, 2].deactivate()
+            if uct_mlr and (not uct_ras_to_aerobic):
+                m.fs.MX2.pressure_equality_constraints[0.0, 3].deactivate()
         for item in side_units:
             item['mixer'].pressure_equality_constraints[0.0, 2].deactivate()
+        if warm_snapshot is not None:
+            warm_record['seeded_variables'] = initial_point['seeded_variables'] = _apply_variable_snapshot(m, warm_snapshot)
         if pin_record is not None:
             from watertap_engine_mcp.utils.non_ebpr_pin import NonEbprPinError, zero_jacobian_rows
             reactivated = [row.name for row in pinned_rows if row.active]
@@ -3998,9 +4906,11 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
                 raise NonEbprPinError(f'the pinned model carries zero Jacobian rows {zero_rows[:5]}')
             pin_record['zero_jacobian_rows_before_solve'] = 0
         declare_multiplier_import(m)
+        pre_base_point = [(var, var.value) for var in m.component_data_objects(pyo.Var, descend_into=True) if not var.fixed]
         solver = get_solver()
         solver.options.update(base_solver_options)
         _phases.enter('solve', phase=base_phase)
+        base_error: Exception | None = None
         try:
             solve_results = solver.solve(m, tee=False, **native_solve_kwargs)
         except Exception as exc:
@@ -4008,13 +4918,42 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
             if initial_point is not None:
                 solve_attempts[-1]['initial_point'] = initial_point
             base_recorded = True
-            raise
-        solve_attempts.append(solve_attempt_record(base_phase, options=base_solver_options, results=solve_results, log_path=native_log_path))
-        if initial_point is not None:
-            solve_attempts[-1]['initial_point'] = initial_point
+            if native_log_path is None or not solve_attempts[-1].get('ipopt_exit') or base_retry(base_solver_options, base_phase) is None:
+                raise
+            base_error, solve_results = (exc, None)
+        else:
+            solve_attempts.append(solve_attempt_record(base_phase, options=base_solver_options, results=solve_results, log_path=native_log_path))
+            if initial_point is not None:
+                solve_attempts[-1]['initial_point'] = initial_point
         base_recorded = True
-        base_converged = bool(pyo.check_optimal_termination(solve_results))
-        polish_multipliers = capture_multipliers(m, source=base_phase)
+        base_converged = solve_results is not None and bool(pyo.check_optimal_termination(solve_results))
+        base_source = base_phase
+        retry = None if base_converged or native_log_path is None else base_retry(base_solver_options, base_phase)
+        if retry is not None:
+            retry_phase, retry_options = retry
+            post_base_point = [(var, var.value) for var, _ in pre_base_point]
+            for var, value in pre_base_point:
+                var.set_value(value, skip_validation=True)
+            native_log_path.unlink(missing_ok=True)
+            retry_solver = get_solver()
+            retry_solver.options.update(retry_options)
+            _phases.enter('solve', phase=retry_phase)
+            try:
+                retry_results = retry_solver.solve(m, tee=False, **native_solve_kwargs)
+            except Exception as exc:
+                solve_attempts.append(solve_attempt_record(retry_phase, options=retry_options, exception=exc, log_path=native_log_path))
+                for var, value in post_base_point:
+                    var.set_value(value, skip_validation=True)
+            else:
+                solve_attempts.append(solve_attempt_record(retry_phase, options=retry_options, results=retry_results, log_path=native_log_path))
+                solve_results = retry_results
+                base_converged = bool(pyo.check_optimal_termination(retry_results))
+                base_source = retry_phase
+            if initial_point is not None:
+                solve_attempts[-1]['initial_point'] = initial_point
+        if solve_results is None:
+            raise base_error
+        polish_multipliers = capture_multipliers(m, source=base_source)
         branch_resolve_options = {**base_solver_options, 'bound_push': 1e-08, 'bound_frac': 1e-08}
 
         def nitrifier_branch_check() -> Tuple[Any, Dict[str, Any] | None]:
@@ -4026,7 +4965,7 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
                 branch_solver = get_solver()
                 branch_solver.options.update(branch_resolve_options)
                 return branch_solver.solve(m, tee=False, **native_solve_kwargs)
-            reseeded_results, recovery = select_nitrifying_branch(m, list(reactors), aerated_units, resolve=resolve_base_solve, is_optimal=pyo.check_optimal_termination, waste_port=m.fs.WAS.inlet, permeate_port=m.fs.TreatedEffluent.inlet, particulates=particulates, boundary_blocks=boundary_blocks, ammonium_margins=NITRIFIER_RESEED_AMMONIUM_MARGINS, viability_floor_mg_l=AUTOTROPH_VIABILITY_FLOOR_MG_L)
+            reseeded_results, recovery = select_nitrifying_branch(m, list(reactors), aerated_units, resolve=resolve_base_solve, is_optimal=pyo.check_optimal_termination, waste_port=m.fs.WAS.inlet, permeate_port=m.fs.TreatedEffluent.inlet, particulates=particulates, boundary_blocks=boundary_blocks, ammonium_margins=NITRIFIER_RESEED_AMMONIUM_MARGINS, viability_floor_mg_l=AUTOTROPH_VIABILITY_FLOOR_MG_L, effluent_solids_port=m.fs.TreatedEffluent.inlet if clarifier else None)
             if recovery is not None:
                 recovery['resolve_solver_options'] = branch_resolve_options
             return (reseeded_results, recovery)
@@ -4040,10 +4979,9 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
             resolution_audit = row_resolution_audit(m, tolerance=native_polish_options['constr_viol_tol'])
             polish_options = {**base_solver_options, **native_polish_options}
             pre_polish_point = [(var, var.value) for var in m.component_data_objects(pyo.Var, descend_into=True) if not var.fixed]
-            polish_plan = ((phase_prefix + 'strict_polish', {**polish_options, **WARM_START_OPTIONS}, True), (phase_prefix + 'strict_polish_cold_restart', polish_options, False))
             polish_error: Exception | None = None
             results = None
-            for phase, options, warm in polish_plan:
+            for phase, options, warm in strict_polish_plan(polish_options, phase_prefix):
                 if warm:
                     warm_record = export_warm_start(m, multipliers)
                 else:
@@ -4069,46 +5007,68 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
                 polish_record['energy_row_restatement'] = energy_restatement
                 polish_record['row_resolution_audit'] = resolution_audit
                 solve_attempts.append(polish_record)
-                if polish_error is None and pyo.check_optimal_termination(results):
+                polish_record['strict_optimal_exit'] = polish_error is None and strict_optimal_exit(results)
+                if polish_record['strict_optimal_exit']:
                     break
             clear_warm_start(m)
             if polish_error is not None:
                 raise polish_error
+            if not strict_optimal_exit(results) and pyo.check_optimal_termination(results):
+                from pyomo.opt import TerminationCondition
+                results.solver.termination_condition = TerminationCondition.other
             return results
 
         def rate_ebpr_steady_state(record: Dict[str, Any]) -> Any:
             """Public engineering calculation interface."""
-            from watertap_engine_mcp.solver.ebpr_steady_state import EBPR_ROUTE_RULING_ID, ebpr_stability, load_train_state, ray_seed, seeded_start, settle
+            from watertap_engine_mcp.solver.ebpr_steady_state import EBPR_ROUTE_RULING_ID, ebpr_stability, fed_pool_seed, load_train_state, ray_seed, seeded_start, settle
             from watertap_engine_mcp.solver.nitrifier_invasion import solved_srt_d
             from watertap_engine_mcp.utils.non_ebpr_pin import unpin_non_ebpr_pools
             _phases.enter('ebpr_seed')
             invasion = pin_record['pao_invasion']
             record.update({'ruling': EBPR_ROUTE_RULING_ID, 'trigger': {'invasion_rate_per_d': invasion.get('invasion_rate_per_d'), 'srt_d': invasion.get('srt_d'), **({'fed_pools_kg_m3': dict(fed_pools)} if fed_pools else {})}})
-            if invasion.get('invasive') is not True:
+            washout = invasion.get('invasive') is False and bool(fed_pools)
+            if invasion.get('invasive') is not True and (not washout):
                 record['refused'] = 'FED_POOLS_WITHOUT_INVASION'
-                raise ValueError(f'{EBPR_ROUTE_TARGET}: the feed carries PAO pools {fed_pools} (kg/m3) and the zero-pool start is not invaded (invasion rate {invasion.get('invasion_rate_per_d')!r}): no qualified route rates this feed')
+                raise ValueError(f"{EBPR_ROUTE_TARGET}: the feed carries PAO pools {fed_pools} (kg/m3) and the zero-pool start's invasion test has no answer (invasion rate {invasion.get('invasion_rate_per_d')!r}): no qualified route rates this feed")
+            record['state'] = 'fed_pool_washout' if washout else 'invaded'
             record['unpin'] = unpin_non_ebpr_pools(m, pinned_rows, pin_fixed, dof=pin_record['dof'])
             for pool, value in fed_pools.items():
                 m.fs.FeedWater.conc_mass_comp[0, pool].fix(value)
                 m.fs.MX1.feed_water_state[0.0].conc_mass_comp[pool].set_value(value)
             pinned_srt_d = solved_srt_d(reactors, m.fs.WAS.inlet, particulates)
-            record['seed'] = ray_seed(m, list(reactors), invasion, srt_d=pinned_srt_d, permeate_port=m.fs.TreatedEffluent.inlet, waste_port=m.fs.WAS.inlet)
+            record['seed'] = fed_pool_seed([unit.local_name for unit in reactors], [float(pyo.value(unit.volume[0.0])) for unit in reactors], fed_pools, invasion) if washout else ray_seed(m, list(reactors), invasion, srt_d=pinned_srt_d, permeate_port=m.fs.TreatedEffluent.inlet, waste_port=m.fs.WAS.inlet)
             _phases.enter('ebpr_trajectory')
             dynamics, start = seeded_start(m, list(reactors), record['seed'])
             trajectory = settle(dynamics, start, srt_d=pinned_srt_d)
             record['trajectory'] = {key: value for key, value in trajectory.items() if key != 'values'}
-            record['trajectory']['stream_blocks_set'] = load_train_state(m, list(reactors), dynamics, trajectory['values'], boundary_blocks=boundary_blocks)
+
+            def load_settled() -> Any:
+                if uct:
+                    dynamics.set_state(trajectory['values'])
+                    uct_load_state()
+                    return 'uct_load_state'
+                return load_train_state(m, list(reactors), dynamics, trajectory['values'], boundary_blocks=boundary_blocks)
+            record['trajectory']['stream_blocks_set'] = load_settled()
+
+            def seeded_solve(phase: str, options: Dict[str, Any]) -> Tuple[Any, str]:
+                ebpr_solver = get_solver()
+                ebpr_solver.options.update(options)
+                try:
+                    results = ebpr_solver.solve(m, tee=False, **native_solve_kwargs)
+                except Exception as exc:
+                    solve_attempts.append(solve_attempt_record(phase, options=options, exception=exc, log_path=native_log_path))
+                    return (None, f'{type(exc).__name__}: {exc}')
+                solve_attempts.append(solve_attempt_record(phase, options=options, results=results, log_path=native_log_path))
+                return (results, str(results.solver.termination_condition))
             _phases.enter('ebpr_solve')
-            ebpr_solver = get_solver()
-            ebpr_solver.options.update(branch_resolve_options)
-            try:
-                results = ebpr_solver.solve(m, tee=False, **native_solve_kwargs)
-            except Exception as exc:
-                solve_attempts.append(solve_attempt_record('ebpr_seeded_solve', options=branch_resolve_options, exception=exc, log_path=native_log_path))
-                record['seeded_solve'] = f'{type(exc).__name__}: {exc}'
-                raise
-            solve_attempts.append(solve_attempt_record('ebpr_seeded_solve', options=branch_resolve_options, results=results, log_path=native_log_path))
-            record['seeded_solve'] = str(results.solver.termination_condition)
+            results, record['seeded_solve'] = seeded_solve('ebpr_seeded_solve', branch_resolve_options)
+            if (results is None or not pyo.check_optimal_termination(results)) and uct_start == 'walk_route':
+                record['trajectory']['stream_blocks_set'] = load_settled()
+                retried, record['seeded_solve_unscaled'] = seeded_solve('ebpr_seeded_solve_unscaled', {**branch_resolve_options, **UNSCALED_POLISH_OPTIONS})
+                if retried is not None:
+                    results = retried
+            if results is None:
+                raise ValueError(f'{EBPR_ROUTE_TARGET}: the seeded solve failed: {record['seeded_solve']}' + (f'; unscaled: {record['seeded_solve_unscaled']}' if 'seeded_solve_unscaled' in record else ''))
             if not pyo.check_optimal_termination(results):
                 return results
             multipliers = capture_multipliers(m, source='ebpr_seeded_solve')
@@ -4132,6 +5092,89 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
             if reseeded_results is not None:
                 solve_results = reseeded_results
                 polish_multipliers = capture_multipliers(m, source='nitrifier_branch_reseed')
+
+        def uct_load_state() -> None:
+            """UCT_MBR_RULE: carry the reactor outlets (a settled train state) through every other stream block in the
+            template's flow order, then the reactors' own rows (solver.uct_pao_branch)."""
+            from idaes.core.util.initialization import propagate_state as carry
+            from watertap_engine_mcp.solver.uct_pao_branch import refresh_reactor_rows
+
+            def through(*names: str) -> None:
+                for name in names:
+                    carry(arc=getattr(m.fs, name))
+
+            def unit_at_inlet(unit: Any) -> None:
+                unit.initialize(outlvl=idaeslog.WARNING)
+            (through('a02x'), unit_at_inlet(m.fs.AXSplit), through('a10'), unit_at_inlet(m.fs.ANRPressure))
+            (through('a11'), unit_at_inlet(m.fs.MX1), through('a02', 'a02a'))
+            side = side_mixer.get('anoxic')
+            if side is not None:
+                (through('a_side_anoxic'), unit_at_inlet(side), through('a02as'))
+            through('a03')
+            through(*(f'a_aerobic_{index}' for index in range(len(aerobic_units) - 1)))
+            if uct_mlr:
+                (through('a04x'), unit_at_inlet(m.fs.MLRSplit), through('a_mlr'), unit_at_inlet(m.fs.MLRPressure))
+                through('a_mlr_return')
+            through('a04')
+            if membrane_tank is not None:
+                through('a04m')
+            (unit_at_inlet(m.fs.MBR), through('a05', 'a06'), unit_at_inlet(m.fs.SludgeSplitter), through('a07', 'a08'))
+            if vdeox is not None:
+                through('a08d')
+            (unit_at_inlet(m.fs.RASPressure), through('a09'))
+            if uct_ras_to_aerobic:
+                (unit_at_inlet(getattr(m.fs, RAS_MIXER_UNIT)), through('a03r'))
+            (unit_at_inlet(m.fs.MX2), through('a02t'))
+            m.fs.MX1.pressure_equality_constraints[0.0, 2].deactivate()
+            m.fs.MX2.pressure_equality_constraints[0.0, 2].deactivate()
+            if uct_mlr and (not uct_ras_to_aerobic):
+                m.fs.MX2.pressure_equality_constraints[0.0, 3].deactivate()
+            if uct_ras_to_aerobic:
+                getattr(m.fs, RAS_MIXER_UNIT).pressure_equality_constraints[0.0, 2].deactivate()
+            if side is not None:
+                side.pressure_equality_constraints[0.0, 2].deactivate()
+            refresh_reactor_rows(reactors)
+
+        def pao_branch_check() -> Tuple[Any, Dict[str, Any] | None]:
+            """UCT_MBR_RULE: the PAO branch of an optimal solve (solver.uct_pao_branch.UCT_PAO_BRANCH_RULE), seeded
+            at the plant-state start's EBPR estimate at the solved SRT, solids-proportional across the reactors."""
+            from watertap_engine_mcp.solver.nitrifier_invasion import solved_srt_d
+            from watertap_engine_mcp.solver.uct_pao_branch import POOLS, select_pao_branch
+            _phases.enter('pao_branch')
+            srt = solved_srt_d(reactors, m.fs.WAS.inlet, particulates)
+            volume = sum((float(pyo.value(unit.volume[0.0])) for unit in reactors))
+            estimate = _uct_ebpr_pool_estimate(read=lambda name, unit=None: float(pyo.value(getattr(m.fs.rxn, name) if unit is None else pyo.units.convert(getattr(m.fs.rxn, name), to_units=unit))), feed=lambda component: feed_conc[component], feed_flow_m3_d=q_m3_d, volume_m3=volume, srt_d=srt, kg_per_m3=None, per_day=1 / pyo.units.day)['basin_kg_m3']
+
+            def solids(unit: Any) -> float:
+                out = unit.control_volume.properties_out[0.0].conc_mass_comp
+                return sum((float(pyo.value(out[c])) for c in particulates if c not in POOLS))
+            reference = solids(aerobic_units[-1])
+            seed = {unit.local_name: {pool: estimate[pool] * solids(unit) / reference for pool in POOLS} for unit in reactors}
+
+            def resolve() -> Any:
+                pao_solver = get_solver()
+                pao_solver.options.update(branch_resolve_options)
+                results = pao_solver.solve(m, tee=False, **native_solve_kwargs)
+                solve_attempts.append(solve_attempt_record('uct_pao_branch_seeded_solve', options=branch_resolve_options, results=results, log_path=native_log_path))
+                return results
+            return select_pao_branch(m, list(reactors), seed_kg_m3=seed, srt_d=srt, resolve=resolve, is_optimal=pyo.check_optimal_termination, load=uct_load_state)
+        if uct and pin_record is None and pyo.check_optimal_termination(solve_results):
+            reseeded_results, pao_branch = pao_branch_check()
+            if reseeded_results is not None:
+                solve_results = reseeded_results
+                again, recovery = nitrifier_branch_check()
+                if again is not None:
+                    solve_results = again
+                if recovery is not None:
+                    pao_branch['nitrifier_branch'] = recovery
+        if uct and pyo.check_optimal_termination(solve_results):
+            from watertap_engine_mcp.solver.uct_pao_branch import PAO_VIABILITY_FLOOR_MG_L, peak_pao_mg_l, train_stability
+            if peak_pao_mg_l(reactors) >= PAO_VIABILITY_FLOOR_MG_L:
+                _phases.enter('uct_ebpr_stability')
+                try:
+                    ebpr_stability_record = train_stability(m, list(reactors))
+                except Exception as exc:
+                    ebpr_stability_record = {'verdict': None, 'unanswered': f'{type(exc).__name__}: {exc}'}
         if design_targets.get('process_balance_native_export') is True and pyo.check_optimal_termination(solve_results):
             solve_results = strict_polish(polish_multipliers)
         if pin_record is not None and pyo.check_optimal_termination(solve_results):
@@ -4147,6 +5190,12 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
             if ebpr_route and (pin_record['pao_invasion'].get('invasive') is True or fed_pools):
                 ebpr_record = {}
                 solve_results = rate_ebpr_steady_state(ebpr_record)
+            if uct_start in ('walk_route', 'pinned'):
+                ebpr_stability_record, uct_start_record = _uct_direct_route_records(uct_start, pin_record.get('pao_invasion'), ebpr_record, screen_held=uct_pao_screen is not None and (not uct_pao_screen['ebpr_design_basis']))
+                if pyo.check_optimal_termination(solve_results):
+                    from watertap_engine_mcp.solver.uct_pao_branch import PAO_VIABILITY_FLOOR_MG_L, peak_pao_mg_l
+                    uct_admission, uct_refusal = _uct_direct_admission(pin_record, ebpr_record, screen=uct_pao_screen, pools_reached=peak_pao_mg_l(reactors) >= PAO_VIABILITY_FLOOR_MG_L)
+                    uct_start_record = {**uct_start_record, 'admission': uct_admission, **({'refused': uct_refusal} if uct_refusal else {})}
         termination = str(solve_results.solver.termination_condition)
         optimal = pyo.check_optimal_termination(solve_results)
     except Exception as exc:
@@ -4154,16 +5203,29 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
         native_failure_message = str(exc)
         optimal = False
         solve_results = None
-        if start_used == PLANT_STATE_START and (not base_recorded):
+        if not base_recorded:
             solve_attempts.append({'phase': base_phase, 'solver_options': dict(base_solver_options), 'exception': f'{type(exc).__name__}: {exc}', 'failed_before_the_solve': True, 'initial_point': initial_point})
+    if warm_record is not None and warm_snapshot is not None:
+        warm_record['base_optimal'] = base_converged
     if start_used == PLANT_STATE_START and (not base_converged) and (not base_recorded) and (not default_solver_unit_initialisation) and (PLANT_STATE_START_UNIT_SOLVER is not None):
         _phases.enter('fallback')
-        retry_result = _modified_asm2d_mbr_rating_direct_result(started=started, engine_template_name=engine_template_name, template_config=template_config, design_targets=design_targets, fractionation=fractionation, default_solver_unit_initialisation=True, prior_solve_attempts=solve_attempts, kinetics_record=kinetics_record)
+        retry_result = _modified_asm2d_mbr_rating_direct_result(started=started, engine_template_name=engine_template_name, template_config=template_config, design_targets=design_targets, fractionation=fractionation, initial_start=initial_start, default_solver_unit_initialisation=True, prior_solve_attempts=solve_attempts, kinetics_record=kinetics_record, influent_iss=influent_iss)
         _phases.close()
         return retry_result
-    if start_used == PLANT_STATE_START and (not base_converged):
+    next_start = None if start_used == NEIGHBOUR_WARM_START else ladder_next_start(ladder=start_ladder, start_used=start_used, initial_start=initial_start, base_converged=base_converged)
+    if start_ladder and next_start == PLANT_STATE_START:
+        try:
+            form_plant_state_start()
+        except _PlantStateStartNotFormed as exc:
+            solve_attempts.append({'phase': BASE_PHASE_BY_START[PLANT_STATE_START], 'ladder': RATING_START_LADDER_RULE, 'not_attempted': f'the plant-state start could not be formed: {exc}'})
+        else:
+            _phases.enter('fallback')
+            ladder_result = _modified_asm2d_mbr_rating_direct_result(started=started, engine_template_name=engine_template_name, template_config=template_config, design_targets=design_targets, fractionation=fractionation, initial_start=PLANT_STATE_START, prior_solve_attempts=solve_attempts, kinetics_record=kinetics_record, influent_iss=influent_iss)
+            _phases.close()
+            return ladder_result
+    if next_start == CONSTANT_START:
         _phases.enter('fallback')
-        fallback_result = _modified_asm2d_mbr_rating_direct_result(started=started, engine_template_name=engine_template_name, template_config=template_config, design_targets=design_targets, fractionation=fractionation, initial_start=CONSTANT_START, prior_solve_attempts=solve_attempts, kinetics_record=kinetics_record)
+        fallback_result = _modified_asm2d_mbr_rating_direct_result(started=started, engine_template_name=engine_template_name, template_config=template_config, design_targets=design_targets, fractionation=fractionation, initial_start=CONSTANT_START, prior_solve_attempts=solve_attempts, kinetics_record=kinetics_record, influent_iss=influent_iss)
         _phases.close()
         return fallback_result
     _phases.enter('extraction', optimal=optimal)
@@ -4196,23 +5258,69 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
         so the result, the SRT and the native export always describe the state
         the solver actually returned.
         """
-        verify_live_geometry(geometry_contract, {**({} if aerobic_only else {'Anoxic': m.fs.Anoxic}), **{f'Aerobic{index}': unit for index, unit in enumerate(aerobic_units, 1)}, **({'MembraneTank': m.fs.MembraneTank} if membrane_tank is not None else {})})
+        verify_live_geometry(geometry_contract, {**({} if aerobic_only else {'Anoxic': m.fs.Anoxic}), **{f'Aerobic{index}': unit for index, unit in enumerate(aerobic_units, 1)}, **({'MembraneTank': m.fs.MembraneTank} if membrane_tank is not None else {}), **({'Anaerobic': m.fs.Anaerobic} if uct else {}), **({UCT_DEOXYGENATION_UNIT: getattr(m.fs, UCT_DEOXYGENATION_UNIT)} if vdeox is not None else {}), **({POST_ANOXIC_UNIT: getattr(m.fs, POST_ANOXIC_UNIT)} if vpost is not None else {}), **({REAERATION_UNIT: reaeration_unit} if reaeration_unit is not None else {})})
         from watertap_engine_mcp.utils.effluent_metrics import aggregate_biological_effluent_metrics
         permeate = port_components(m.fs.TreatedEffluent.inlet)
         aerobic = port_components(aerobic_units[-1].outlet)
         retentate = port_components(m.fs.SludgeSplitter.inlet)
         waste = port_components(m.fs.WAS.inlet)
         reactor_inventory = (0.0 if aerobic_only else vanox * sum((port_components(m.fs.Anoxic.outlet)[component] for component in particulates)) / 1000.0) + sum((volume * sum((port_components(unit.outlet)[component] for component in particulates)) / 1000.0 for unit, volume in zip(aerobic_units, aerobic_volumes))) + (membrane_tank['volume_m3'] * sum((retentate[component] for component in particulates)) / 1000.0 if membrane_tank is not None else 0.0)
+        uct_units = ([('Anaerobic', m.fs.Anaerobic, vana)] if uct else []) + ([(UCT_DEOXYGENATION_UNIT, getattr(m.fs, UCT_DEOXYGENATION_UNIT), vdeox)] if vdeox is not None else [])
+        if vpost is not None:
+            uct_units.append((POST_ANOXIC_UNIT, getattr(m.fs, POST_ANOXIC_UNIT), vpost))
+        if reaeration_unit is not None:
+            uct_units.append((REAERATION_UNIT, reaeration_unit, vreaer))
+        for _name, unit, volume in uct_units:
+            reactor_inventory += volume * sum((port_components(unit.outlet)[component] for component in particulates)) / 1000.0
         waste_biomass = qwas_m3_d * sum((waste[component] for component in particulates)) / 1000.0
+        if clarifier:
+            waste_biomass += q_perm * sum((permeate[component] for component in particulates)) / 1000.0
         srt_d = reactor_inventory / waste_biomass if waste_biomass > 0 else None
         n_in = q_m3_d * total_n_mg_l({component: feed_conc[component] * 1000.0 for component in components}) / 1000.0 + sum((item['flow_m3_d'] * total_n_mg_l({c: v * 1000.0 for c, v in item['conc_kg_m3'].items()}) / 1000.0 for item in side_units))
         n_out = q_perm * total_n_mg_l(permeate) / 1000.0 + qwas_m3_d * total_n_mg_l(waste) / 1000.0
         n_err_pct = 100.0 * (n_out - n_in) / n_in if n_in else None
         max_residual = _max_active_constraint_residual(m)
-        settled = {'MLSS_settled_mg_L': round(mlss_mg_l(aerobic), 4), 'MLSS_basin_mg_L': round(mlss_mg_l(aerobic), 4), 'MLSS_cage_mg_L': round(mlss_mg_l(retentate), 4), 'MLSS_cage_to_basin_ratio': mlss_mg_l(retentate) / mlss_mg_l(aerobic) if mlss_mg_l(aerobic) else None, 'SRT_actual_d': round(float(srt_d), 4) if srt_d is not None else None, 'MLVSS_MLSS_ratio': None, 'X_AUT_mg_L': aerobic['X_AUT'], 'X_H_mg_L': aerobic['X_H'], 'X_I_mg_L': aerobic['X_I'], 'aerobic_kla_per_hr': [float(pyo.value(unit.KLa[0] if unit.KLa.is_indexed() else unit.KLa)) if hasattr(unit, 'KLa') else None for unit in aerobic_units], 'recycle_ratios_actual': {'ras': recycle_ratio, 'was_flow_m3_d': qwas_m3_d}, 'reactor_volumes_m3': {'Aerobic': vaer_total} if aerobic_only else {'Anoxic': vanox, 'Aerobic': vaer_total}, 'aerobic_stage_volumes_m3': aerobic_volumes}
+        settled = {'MLSS_settled_mg_L': round(mlss_mg_l(aerobic), 4), 'MLSS_basin_mg_L': round(mlss_mg_l(aerobic), 4), 'MLSS_cage_mg_L': round(mlss_mg_l(retentate), 4), 'MLSS_cage_to_basin_ratio': mlss_mg_l(retentate) / mlss_mg_l(aerobic) if mlss_mg_l(aerobic) else None, 'SRT_actual_d': round(float(srt_d), 4) if srt_d is not None else None, 'MLVSS_MLSS_ratio': None, 'X_AUT_mg_L': aerobic['X_AUT'], 'X_H_mg_L': aerobic['X_H'], 'X_I_mg_L': aerobic['X_I'], 'aerobic_kla_per_hr': [float(pyo.value(unit.KLa[0] if unit.KLa.is_indexed() else unit.KLa)) if hasattr(unit, 'KLa') else None for unit in aerobic_units], 'recycle_ratios_actual': {'ras': recycle_ratio, 'was_flow_m3_d': qwas_m3_d, **({'mlr': float(pyo.value(m.fs.MLRPressure.outlet.flow_vol[0.0])) * 86400.0 / q_in_m3_d, 'mlr_stated': mlr_ratio} if two_return else {}), **({'ras': float(pyo.value(m.fs.RASPressure.outlet.flow_vol[0.0])) * 86400.0 / q_in_m3_d, 'ras_stated': recycle_ratio, RAS_RETURN_TARGET: 'aerobic'} if ras_to_aerobic else {})}, 'reactor_volumes_m3': {'Aerobic': vaer_total} if aerobic_only else {'Anoxic': vanox, 'Aerobic': vaer_total, **({POST_ANOXIC_UNIT: vpost} if vpost is not None else {}), **({REAERATION_UNIT: vreaer} if vreaer is not None else {})}, 'aerobic_stage_volumes_m3': aerobic_volumes}
+        if clarifier:
+            escape = float(pyo.value(separator.split_fraction[0.0, treated_outlet, particulates[0]]))
+            settled['secondary_clarifier'] = {'effluent_tss_stated_mg_L': effluent_tss_mg_l, CLARIFIER_HELD_TSS_FIELD: mlss_mg_l(permeate), 'held_basis': f'particulate COD / {cod_to_vss} of the treated effluent (VSS-like; no inorganic solids): the escape row holds this, not the total TSS', 'particulate_escape_fraction': escape, 'underflow_flow_m3_d': q_in_m3_d * recycle_ratio + qwas_m3_d, 'underflow_MLSS_mg_L': mlss_mg_l(retentate), 'srt_counts_effluent_solids': True, 'basis': DIRECT_CLARIFIER_POST_RATING_RULE, 'basis_standing': 'PROPOSED: owner question OQ1', **({'initialisation': escape_record} if escape_record is not None else {})}
+        if vpost is not None:
+            settled['post_anoxic'] = {'volume_m3': vpost, **{key: port_components(getattr(m.fs, POST_ANOXIC_UNIT).outlet)[key] for key in ('S_NO3', 'S_NH4', 'S_O2', 'S_A', 'S_F')}, 'reaeration': 'none stated (POST_ANOXIC_REAERATION_RULE)' if vreaer is None else REAERATION_UNIT}
+        if reaeration_unit is not None:
+            outlet = port_components(reaeration_unit.outlet)
+            settled['reaeration'] = {'volume_m3': vreaer, 'do_set_point_mg_L': do_kg_m3 * 1000.0, 'oxygen_supplied_kg_d': float(pyo.value(reaeration_unit.injection[0.0, 'Liq', 'S_O2'])) * 86400.0, **{key: outlet[key] for key in ('S_NO3', 'S_NH4', 'S_O2', 'S_A', 'S_F', 'S_N2')}, 'aerated_kla_per_hr': float(pyo.value(reaeration_unit.KLa[0] if reaeration_unit.KLa.is_indexed() else reaeration_unit.KLa)) if hasattr(reaeration_unit, 'KLa') else None, 'basis': POST_ANOXIC_REAERATION_RULE}
+        from watertap_engine_mcp.utils.solids_aggregate import TracerTopologyError, tss_aggregate
+        effluent_tss_total: float | None = None
+        try:
+            iss_record = dict(influent_iss or {})
+            tss = tss_aggregate(m, influent_iss_mg_l=iss_record.get('mg_L'), influent_iss_basis=str(iss_record.get('basis')), feed_unit=m.fs.FeedWater, zones=[(unit.local_name, unit.outlet) for unit in reactors] + ([('TreatedEffluent', m.fs.TreatedEffluent.inlet)] if clarifier else []), basin_port=aerobic_units[-1].outlet, cage_port=m.fs.SludgeSplitter.inlet, waste_port=m.fs.WAS.inlet, waste_flow_m3_d=qwas_m3_d, port_components=port_components)
+            if clarifier:
+                treated = tss['zones']['TreatedEffluent']
+                closure = dict(tss['influent_ISS_closure'])
+                closure['effluent_kg_d'] = treated['ISS_influent_mg_L'] * q_perm / 1000.0
+                out_kg_d = closure['waste_kg_d'] + closure['effluent_kg_d']
+                closure['error_pct'] = 100.0 * (out_kg_d - closure['in_kg_d']) / closure['in_kg_d'] if closure['in_kg_d'] > 0 else None
+                tss['influent_ISS_closure'] = closure
+                effluent_tss_total = treated['TSS_mg_L']
+                settled['secondary_clarifier'].update({'effluent_TSS_total_mg_L': treated['TSS_mg_L'], 'effluent_VSS_mg_L': treated['VSS_mg_L'], 'effluent_ISS_package_mg_L': treated['ISS_package_mg_L'], 'effluent_ISS_influent_mg_L': treated['ISS_influent_mg_L'], 'total_basis': TSS_AGGREGATE_RULE_REF})
+            settled.update({'MLSS_basis': 'particulate COD / 1.5686 (about the VSS; no inorganic solids): TSS_* carry the TSS', 'TSS_basin_mg_L': round(tss['basin']['TSS_mg_L'], 4), 'TSS_cage_mg_L': round(tss['cage']['TSS_mg_L'], 4), 'WAS_TSS_kg_d': round(tss['WAS_TSS_kg_d'], 4), 'MLVSS_MLSS_ratio': tss['basin']['VSS_TSS_ratio'], 'tss_aggregate': tss})
+        except TracerTopologyError as exc:
+            settled['tss_aggregate'] = {'refused': str(exc), 'rule': TSS_AGGREGATE_RULE_REF}
+            if clarifier:
+                settled['secondary_clarifier']['effluent_TSS_total_mg_L'] = None
+        if uct:
+            settled.update(_uct_settled(m, recycle_ratio=recycle_ratio, anaerobic_recycle=anaerobic_recycle, recycle_bases=recycle_bases, qwas_m3_d=qwas_m3_d, vana=vana, vanox=vanox, vaer_total=vaer_total, vdeox=vdeox, reactors=reactors, port_components=port_components, mlss_mg_l=mlss_mg_l, options=uct_options))
+        if not aerobic_only:
+            settled['anoxic_zone'] = _anoxic_zone_balance(m, vanox, port_components)
+        if anoxic_oxygen is not None:
+            settled['anoxic_aeration'] = {'kla_o2_per_h': anoxic_oxygen['kla_o2_per_h'], 's_o2_saturation_mg_L': float(pyo.value(m.fs.Anoxic.S_O_eq)) * 1000.0, 'do_mg_L': port_components(m.fs.Anoxic.outlet)['S_O2'], 'o2_transfer_kg_d': float(pyo.value(pyo.units.convert(m.fs.Anoxic.injection[0, 'Liq', 'S_O2'], to_units=pyo.units.kg / pyo.units.day))), 'source': anoxic_oxygen['source']}
         if membrane_tank is not None:
             settled['membrane_tank'] = {'volume_m3': membrane_tank['volume_m3'], 'representation_m3': float(pyo.value(m.fs.MembraneTank.volume[0])), 'representation': MEMBRANE_TANK_LIQUOR_EQUIVALENCE, 'kla_o2_per_h': membrane_tank['kla_o2_per_h'], 's_o2_saturation_mg_L': float(pyo.value(m.fs.MembraneTank.S_O_eq)) * 1000.0, 'do_mg_L': port_components(m.fs.MembraneTank.outlet)['S_O2'], 'o2_transfer_kg_d': float(pyo.value(pyo.units.convert(m.fs.MembraneTank.injection[0, 'Liq', 'S_O2'], to_units=pyo.units.kg / pyo.units.day))), 'MLSS_mg_L': mlss_mg_l(retentate), 'source': membrane_tank['source']}
         effluent = {'flow_m3_d': q_perm, 'temperature_K': temperature_k, 'pressure_kPa': pressure_pa / 1000.0, 'components_mg_L': permeate, 'COD_mg_L': cod_mg_l(permeate), 'COD': cod_mg_l(permeate), 'NH4_N_mg_L': permeate['S_NH4'], 'NO3_N_mg_L': permeate['S_NO3'], 'TSS_mg_L': mlss_mg_l(permeate), 'TSS': mlss_mg_l(permeate)}
+        if clarifier:
+            effluent[CLARIFIER_HELD_TSS_FIELD] = mlss_mg_l(permeate)
+            effluent['TSS_mg_L'] = effluent['TSS'] = effluent_tss_total
+            effluent['TSS_basis'] = TSS_AGGREGATE_RULE_REF
         measurement = aggregate_biological_effluent_metrics({component: value / 1000.0 for component, value in permeate.items()}, port_id='TreatedEffluent.inlet')
         effluent['biological_measurement_aggregation'] = measurement
         if measurement['status'] == 'complete':
@@ -4222,13 +5330,18 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
                 if metric in {'COD', 'BOD5', 'TN', 'TKN', 'TP'}:
                     effluent[metric] = value_mg_l
             effluent['phosphorus_pool_breakdown_mg_L'] = {pool: float(value) * 1000.0 for pool, value in measurement['phosphorus_pools_kg_m3'].items()}
-        rating_result = SolveResult(status='optimal', solution_quality='strict_optimal', solve_seconds=time.monotonic() - started, effluent=effluent, design_parameters_settled=settled, stream_closure={'TN_error_pct': n_err_pct, 'TN': max(0.0, 100.0 - abs(n_err_pct or 0.0)), 'max_constraint_residual': max_residual, 'fractionation_basis': getattr(fractionation, 'closure_errors', {})}, diagnostics={'direct_rating_path': 'modified_asm2d_mbr_fixed_volume', 'sizing_reference': geometry_contract['sizing_reference'], 'geometry_identity': 'verified', 'termination_condition': termination, 'dof': dof, 'max_constraint_residual': max_residual, 'aerobic_stage_count': len(aerobic_units), 'recycle_topology': 'single_mbr_retentate_pressure_changer', REACTION_CONFIG_TARGET: reaction_config_record, **({'biological_topology': 'aerobic_only'} if aerobic_only else {}), **({SIDE_FEEDS_TARGET: [{'role': item['role'], 'flow_m3_d': item['flow_m3_d'], 'enters': 'MBR' if item['into'] is None else item['into'].local_name, 'group_inflow_m3_d': q_in_m3_d, 'ras_ratio_basis': "the group's whole liquid inflow"} for item in side_units]} if side_units else {}), **({'non_ebpr_pin': pin_record} if pin_record is not None else {}), **({'ebpr_steady_state': ebpr_record} if ebpr_record is not None else {}), 'solve_attempts': solve_attempts, **({'initial_point': initial_point} if initial_point is not None else {})}, solver_infeasibility_report=None, flowsheet_svg='', artifact_id='', artifact_path='')
+        rating_result = SolveResult(status='optimal', solution_quality='strict_optimal', solve_seconds=time.monotonic() - started, effluent=effluent, design_parameters_settled=settled, stream_closure={'TN_error_pct': n_err_pct, 'TN': max(0.0, 100.0 - abs(n_err_pct or 0.0)), 'max_constraint_residual': max_residual, 'fractionation_basis': getattr(fractionation, 'closure_errors', {})}, diagnostics={'direct_rating_path': 'modified_asm2d_mbr_fixed_volume', 'sizing_reference': geometry_contract['sizing_reference'], 'geometry_identity': 'verified', 'termination_condition': termination, 'dof': dof, 'max_constraint_residual': max_residual, 'aerobic_stage_count': len(aerobic_units), 'recycle_topology': _uct_recycle_topology(uct_options) if uct else 'ras_to_aerobic_mlr_to_anoxic' if ras_to_aerobic else 'ras_and_mlr_to_anoxic' if two_return else 'single_mbr_retentate_pressure_changer', **({'biological_topology': engine_template_name, 'solids_separator': 'secondary_clarifier' if clarifier else 'membrane', 'direct_rating_rule': DIRECT_CLARIFIER_POST_RATING_RULE} if two_return else {}), REACTION_CONFIG_TARGET: reaction_config_record, 'growth_n_source': growth_n_source_built, **({'biological_topology': 'aerobic_only'} if aerobic_only else {}), **({'biological_topology': 'uct_mbr', 'uct_rule': UCT_MBR_RULE, 'recycle_ratio_basis': recycle_bases, 'uct_pao_branch': pao_branch, 'uct_ebpr_stability': ebpr_stability_record, UCT_EBPR_START_TARGET: uct_start_record or {'rule': UCT_DIRECT_WALK_ROUTE_RULE, 'start': uct_start}} if uct else {}), **({SIDE_FEEDS_TARGET: [{'role': item['role'], 'flow_m3_d': item['flow_m3_d'], 'enters': 'MBR' if item['into'] is None else item['into'].local_name, 'group_inflow_m3_d': q_in_m3_d, 'ras_ratio_basis': "the group's whole liquid inflow"} for item in side_units]} if side_units else {}), **({'non_ebpr_pin': pin_record} if pin_record is not None else {}), **({'ebpr_steady_state': ebpr_record} if ebpr_record is not None else {}), 'solve_attempts': solve_attempts, **({'initial_point': initial_point} if initial_point is not None else {})}, solver_infeasibility_report=None, flowsheet_svg='', artifact_id='', artifact_path='')
         if design_targets.get('process_balance_native_export') is True:
             from watertap_engine_mcp.utils.process_balance_biology_export import export_modified_asm2d_balance
             rating_result.diagnostics['process_balance_native'] = export_modified_asm2d_balance(m, aerobic_units, membrane_tank=m.fs.MembraneTank if membrane_tank is not None else None)
         return (_apply_physicality_gate(rating_result, model_family='asm2d', influent_components_mg_l={component: feed_conc[component] * 1000.0 for component in components}, mass_balance_error_pct={'TN': n_err_pct} if n_err_pct is not None else None, aerobic_do_mg_l=aerobic.get('S_O2')), srt_d)
     if optimal:
         final_result, _final_srt_d = rated_result()
+        if uct_refusal is not None:
+            final_result = _uct_route_not_admitted(final_result, uct_refusal)
+        if warm_holder is not None:
+            warm_holder['solved'] = _neighbour_warm_state(m, *warm_build)
+        _observe_direct_rating(m, reactors, final_result)
         _phases.close()
         return _with_nitrifier_recovery(final_result, nitrifier_recovery)
     native_failed_constraints = []
@@ -4246,7 +5359,7 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
         failure_notes.append(f'coarsest row {coarsest['constraint']} resolves constr_viol_tol with headroom {coarsest['headroom']:.3g}x')
     report = _universal_infeasibility_report(model_family='ModifiedASM2D', solver_status=str(solve_results.solver.status) if solve_results is not None else 'error', termination_condition=termination, message=f'ModifiedASM2d direct MBR rating solve failed: {termination}' + (f' ({native_failure_message})' if native_failure_message else '') + (f'; {'; '.join(failure_notes)}' if failure_notes else ''), remediation=['Check waste_flow_m3_d, recycle ratio, DO target, and fixed reactor volumes.', 'Use the generic structured pipeline only after this direct rating oracle converges.'], diagnostic_basis={'dof': dof, 'waste_flow_m3_d': qwas_m3_d, 'recycle_ratio': recycle_ratio, 'max_constraint_residual': _max_active_constraint_residual(m), 'native_failed_constraints': native_failed_constraints, 'solve_attempts': solve_attempts, **({'initial_point': initial_point} if initial_point is not None else {}), **({'non_ebpr_pin': pin_record} if pin_record is not None else {}), **({'ebpr_steady_state': ebpr_record} if ebpr_record is not None else {}), 'native_solver_log_tail': native_log_path.read_text(errors='replace')[-8000:] if native_log_path is not None and native_log_path.is_file() else None})
     _phases.close()
-    return _with_nitrifier_recovery(_universal_empty_result(status='infeasible_structured', solve_seconds=time.monotonic() - started, diagnostics={'direct_rating_path': 'modified_asm2d_mbr_fixed_volume', 'termination_condition': termination, 'dof': dof, REACTION_CONFIG_TARGET: reaction_config_record, 'solve_attempts': solve_attempts, **({'initial_point': initial_point} if initial_point is not None else {}), **({'non_ebpr_pin': pin_record} if pin_record is not None else {}), **({'ebpr_steady_state': ebpr_record} if ebpr_record is not None else {})}, report=report), nitrifier_recovery)
+    return _with_nitrifier_recovery(_universal_empty_result(status='infeasible_structured', solve_seconds=time.monotonic() - started, diagnostics={'direct_rating_path': 'modified_asm2d_mbr_fixed_volume', 'termination_condition': termination, 'dof': dof, REACTION_CONFIG_TARGET: reaction_config_record, 'growth_n_source': growth_n_source_built, 'solve_attempts': solve_attempts, **({'initial_point': initial_point} if initial_point is not None else {}), **({'non_ebpr_pin': pin_record} if pin_record is not None else {}), **({'ebpr_steady_state': ebpr_record} if ebpr_record is not None else {}), **({UCT_EBPR_START_TARGET: uct_start_record or {'rule': UCT_DIRECT_WALK_ROUTE_RULE, 'start': uct_start}} if uct_start is not None else {})}, report=report), nitrifier_recovery)
 
 def _max_active_constraint_residual(model: Any) -> float | None:
     """Return the largest absolute residual across active scalar constraints."""
@@ -4281,6 +5394,77 @@ def _max_active_constraint_residual(model: Any) -> float | None:
             continue
     return max_residual if seen else None
 
+def _universal_mvc_feed_boundary(influent_temperature_c: float, template_config: Optional[Dict[str, Any]]) -> tuple[float, float]:
+    """The MVC evaporator feed's design boundary: (approach to the brine [K], the feed temperature applied [C]).
+
+    One reading for the feed state and for the first-law screen that precedes the build (MVC_FIRST_LAW_RULE): an
+    influent already warmer than the approach enters as it is.
+    """
+    brine_outlet_temp_k = float((template_config or {}).get('brine_outlet_temp_K') or 333.15)
+    approach_k = float((template_config or {}).get('feed_preheat_approach_K', 10.0))
+    return (approach_k, max(influent_temperature_c, brine_outlet_temp_k - 273.15 - approach_k))
+
+def _universal_mvc_supplied_targets_checked(design_targets: Optional[Dict[str, Any]]) -> None:
+    """Every mvc_evaporator design target the caller supplied, under any spelling, is a finite number.
+
+    MVC_FIRST_LAW_RULE: ``_universal_target_float`` reads ``True`` as 1.0 and passes over a value it cannot parse, so
+    the template's default would stand in for what the caller wrote. A supplied value that is no finite number is
+    refused by its own key (mvc_design_input_refused) before anything is computed from it.
+    """
+    from watertap_engine_mcp.core.mvc_first_law import REFUSAL_INPUT, MvcFirstLawRefused
+
+    def spelled(key: Any) -> str:
+        return str(key).strip().lower().replace('-', '_')
+    supplied = {spelled(key): (key, value) for key, value in (design_targets or {}).items()}
+    for field, spellings in _MVC_TARGET_SPELLINGS.items():
+        for spelling in spellings:
+            key, value = supplied.get(spelled(spelling), (None, None))
+            if value is None:
+                continue
+            try:
+                number = None if isinstance(value, bool) else float(value)
+            except (TypeError, ValueError):
+                number = None
+            if number is None or not math.isfinite(number):
+                raise MvcFirstLawRefused(REFUSAL_INPUT, f'mvc_evaporator design: design_targets.{key} must be a finite number, got {value!r}', {'field': field, 'key': str(key), 'value': repr(value)})
+
+def _universal_mvc_first_law_result(*, started: float, template_config: Dict[str, Any], fractionation: Any, model_family: str, design_targets: Optional[Dict[str, Any]]=None) -> tuple[SolveResult | None, Dict[str, Any] | None]:
+    """An mvc_evaporator inverse design's first law, before any build: (refusal or None, the record).
+
+    MVC_FIRST_LAW_RULE: the point is refused by name when the first law leaves the condensate outside the total
+    condenser's window (mvc_first_law_window), a state outside a property correlation's range
+    (invalid_property_range) or an input out of range (mvc_design_input_refused); the solver is never started on it.
+    """
+    from dataclasses import fields
+    from watertap_engine_mcp.core.mvc_first_law import MVC_FIRST_LAW_RULE, REFUSAL_PROPERTY_RANGE, MvcDesignPoint, MvcFirstLawRefused, checked_approach, refusal_remediation, require_first_law_window
+    from watertap_engine_mcp.core.seawater_feed import density_from_concentration
+    from watertap_engine_mcp.templates.mvc_evaporator import MVCEvaporatorConfig
+    defaults = {item.name: item.default for item in fields(MVCEvaporatorConfig)}
+
+    def stated(key: str) -> Any:
+        value = template_config.get(key)
+        return defaults[key] if value is None else value
+    non_bio = dict(fractionation.non_biological_state)
+    flow_m3_s = float(non_bio.get('flow_m3_d') or 0.0) / 86400.0
+    tds_kg_m3 = float(non_bio.get('TDS_mg_L') or 0.0) / 1000.0
+    influent_c = float(non_bio.get('temperature_K') or 298.15) - 273.15
+    try:
+        _universal_mvc_supplied_targets_checked(design_targets)
+        if template_config.get('target_brine_mass_fraction') is None:
+            return (None, None)
+        checked_approach(stated('feed_preheat_approach_K'))
+        try:
+            density = density_from_concentration(influent_c, tds_kg_m3)
+        except ValueError as exc:
+            raise MvcFirstLawRefused(REFUSAL_PROPERTY_RANGE, f'mvc_evaporator design: {exc}', {'property_package': 'SEAWATER', 'influent_temperature_C': influent_c, 'TDS_kg_m3': tds_kg_m3}) from exc
+        _approach_k, feed_c = _universal_mvc_feed_boundary(influent_c, template_config)
+        record = require_first_law_window(MvcDesignPoint(feed_mass_kg_s=flow_m3_s * density, feed_salt_kg_s=flow_m3_s * tds_kg_m3, feed_temperature_k=feed_c + 273.15, brine_temperature_k=stated('brine_outlet_temp_K'), brine_mass_fraction=stated('target_brine_mass_fraction'), pressure_ratio=stated('pressure_ratio'), compressor_efficiency=stated('compressor_efficiency'), heat_transfer_coeff_w_m2k=stated('heat_transfer_coeff_W_m2K'), influent_temperature_k=influent_c + 273.15))
+    except MvcFirstLawRefused as exc:
+        report = _universal_infeasibility_report(model_family=model_family, solver_status='not_started', termination_condition=exc.code, message=str(exc), remediation=[refusal_remediation(exc)], diagnostic_basis={'rule': MVC_FIRST_LAW_RULE, **exc.basis})
+        status = 'invalid_property_range' if exc.code == REFUSAL_PROPERTY_RANGE else 'infeasible_structured'
+        return (_universal_empty_result(status=status, solve_seconds=time.monotonic() - started, diagnostics={'analysis_mode': 'inverse_design', 'engine_template_name': 'mvc_evaporator', 'refusal': exc.code, 'mvc_first_law': exc.basis}, report=report), exc.basis)
+    return (None, record)
+
 def _universal_apply_non_bio_feed_state(*, session_id: str, engine_template_name: str, fractionation: Any, template_config: Optional[Dict[str, Any]]=None) -> Dict[str, Any]:
     """Apply TenderInfluentBasis-derived feed states to non-biological templates."""
     feed_unit = 'Feed'
@@ -4291,10 +5475,7 @@ def _universal_apply_non_bio_feed_state(*, session_id: str, engine_template_name
     mvc_feed_basis: Optional[Dict[str, Any]] = None
     exact_mvc_mass_flows: Optional[Dict[str, float]] = None
     if engine_template_name in {'mvc_evaporator', 'mvc_crystallizer'}:
-        brine_outlet_temp_k = float((template_config or {}).get('brine_outlet_temp_K') or 333.15)
-        approach_k = float((template_config or {}).get('feed_preheat_approach_K', 10.0))
-        design_feed_c = brine_outlet_temp_k - 273.15 - approach_k
-        applied_c = max(temperature_c, design_feed_c)
+        approach_k, applied_c = _universal_mvc_feed_boundary(temperature_c, template_config)
         if applied_c != temperature_c:
             from watertap_engine_mcp.core.seawater_feed import density_from_concentration, specific_enthalpy
             density = density_from_concentration(temperature_c, tds / 1000.0)
@@ -4575,7 +5756,7 @@ def _demote_on_cod_methane_balance(result: SolveResult, gate: Dict[str, Any]) ->
     diagnostics = {**dict(result.diagnostics or {}), 'cod_methane_balance': gate['record']}
     if gate['code'] is None:
         return result.model_copy(update={'diagnostics': diagnostics})
-    report = _universal_infeasibility_report(model_family='adm1', solver_status='optimal', termination_condition=gate['code'], message=gate['message'], remediation=['Read diagnostics.cod_methane_balance: every term of COD in = liquid + solids out + methane (0.3502 Nm3/kg COD) + H2, H2S, the S0 deposit and the oxidant consumed, and the residual.', 'A residual beyond the tolerance is a model or extraction defect, never a reason to tune the feed: report it.'], diagnostic_basis={'cod_methane_balance': gate['record'], 'note': 'The solve CONVERGED; it was demoted by the post-solve COD-methane balance gate (PUBLIC-RULE-b60c4e378be9), not by the solver.'})
+    report = _universal_infeasibility_report(model_family='adm1', solver_status='optimal', termination_condition=gate['code'], message=gate['message'], remediation=['Read diagnostics.cod_methane_balance: every term of COD in = liquid + solids out + methane (0.3502 Nm3/kg COD) + H2, H2S, the S0 deposit and the oxidant consumed, and the residual.', 'A residual beyond the tolerance is a model or extraction defect, never a reason to tune the feed: report it.'], diagnostic_basis={'cod_methane_balance': gate['record'], 'note': 'The solve CONVERGED; it was demoted by the post-solve COD-methane balance gate (owner ruling 2026-10-16, results.cod_balance), not by the solver.'})
     return result.model_copy(update={'status': 'non_physical', 'solution_quality': 'non_physical', 'diagnostics': diagnostics, 'solver_infeasibility_report': report, 'warnings': [*(result.warnings or []), gate['message']]})
 
 def _universal_infeasibility_report(*, model_family: str, solver_status: str, termination_condition: str, message: str, remediation: list[str], diagnostic_basis: Dict[str, Any] | None=None):
@@ -4997,11 +6178,15 @@ def solve_flowsheet(topology_template: str, feedstock_class: str, plant_flow_kld
     try:
         result = _solve_flowsheet(**arguments, _record=record)
     except RatingGeometryError as exc:
-        return _geometry_refusal(exc)
+        refusal = _geometry_refusal(exc)
     except ModifiedAsm2dKineticsRefused as exc:
-        return _kinetics_refusal(exc)
+        refusal = _kinetics_refusal(exc)
     except ReactionConfigRefused as exc:
-        return _kinetics_refusal(exc, termination_condition='reaction_config_refused')
+        refusal = _kinetics_refusal(exc, termination_condition='reaction_config_refused')
+    else:
+        refusal = None
+    if refusal is not None:
+        return refusal.model_copy(update={'diagnostics': {**refusal.diagnostics, 'jacobian_autoscale': jacobian_autoscale_record()}})
     return result.model_copy(update={'diagnostics': {**result.diagnostics, 'analysis_mode': 'rating', 'sizing_reference': (design_targets or {}).get('sizing_reference'), 'jacobian_autoscale': jacobian_autoscale_record(), **record}})
 
 def _inverse_design_template_config(template_name, config):
@@ -5074,6 +6259,9 @@ def _solve_flowsheet(topology_template: str, feedstock_class: str, plant_flow_kl
         report = _universal_infeasibility_report(model_family='universal', solver_status='not_started', termination_condition='unsupported_objective_spec', message=f"objective_spec '{objective_spec}' is not supported. Valid modes: {sorted(valid_objectives)}", remediation=["Use objective_spec='feasibility' for the existing feasibility solve.", 'Use one of min_capex, min_opex, min_lcow, or min_total_annualized_cost for post-feasibility optimization.'], diagnostic_basis={'objective_spec': objective_spec})
         return _universal_empty_result(status='infeasible_structured', solve_seconds=time.monotonic() - started, diagnostics={'objective_spec': objective_spec}, report=report)
     if str(topology_template or '').strip().lower().replace('-', '_').startswith('adm1'):
+        refused = _ras_return_target_not_routed(design_targets, str(topology_template), started)
+        if refused is not None:
+            return refused
         return _solve_adm1_flowsheet(topology_template=topology_template, plant_flow_kld=plant_flow_kld, influent_basis=influent_basis, design_targets=design_targets, objective_spec=objective_spec, solver=solver, convergence_budget_seconds=convergence_budget_seconds, project_ref=project_ref, plant_slug=plant_slug, workflow_run_id=workflow_run_id, started=started, mineral_chemistry_case=mineral_chemistry_case)
     try:
         template_spec = get_topology_template(topology_template)
@@ -5084,6 +6272,9 @@ def _solve_flowsheet(topology_template: str, feedstock_class: str, plant_flow_kl
             return _universal_empty_result(status='topology_template_not_found', solve_seconds=time.monotonic() - started, diagnostics={'topology_template': topology_template, 'message': f"Topology template '{topology_template}' is not registered."})
     resolved_engine_template = str(getattr(template_spec, 'mcp_template_name', '') or '')
     if resolved_engine_template.strip().lower().replace('-', '_').startswith('adm1'):
+        refused = _ras_return_target_not_routed(design_targets, resolved_engine_template, started)
+        if refused is not None:
+            return refused
         return _solve_adm1_flowsheet(topology_template=resolved_engine_template, plant_flow_kld=plant_flow_kld, influent_basis=influent_basis, design_targets=design_targets, objective_spec=objective_spec, solver=solver, convergence_budget_seconds=convergence_budget_seconds, project_ref=project_ref, plant_slug=plant_slug, workflow_run_id=workflow_run_id, started=started, mineral_chemistry_case=mineral_chemistry_case)
     if mineral_chemistry_case is not None:
         report = _universal_infeasibility_report(model_family=str(getattr(template_spec, 'family', 'universal')), solver_status='not_started', termination_condition='unsupported_mineral_chemistry_handoff_model', message=f"mineral_chemistry_case is currently implemented only for the canonical mADM1 solve path; it must not be silently ignored by topology '{topology_template}'.", remediation=['Use an adm1_* or anaerobic_* topology for the first FeCl3/Fe-S-P vertical slice.', 'Wait for the later ASM2d ferric/alum chemistry adapter before requesting this handoff on an aerobic topology.'], diagnostic_basis={'topology_template': topology_template, 'resolved_engine_template': resolved_engine_template, 'mineral_chemistry_case': mineral_chemistry_case})
@@ -5112,25 +6303,59 @@ def _solve_flowsheet(topology_template: str, feedstock_class: str, plant_flow_kl
     kinetics_record = template_config.pop(MODIFIED_ASM2D_KINETICS_KEY, None)
     if kinetics_record is not None and _record is not None:
         _record[MODIFIED_ASM2D_KINETICS_KEY] = kinetics_record
+    influent_iss = template_config.pop(INFLUENT_ISS_KEY, None)
     property_validity_result = _universal_ro_property_validity_result(started=started, engine_template_name=engine_template_name, template_config=template_config, basis=basis, fractionation=fractionation, design_targets=design_targets)
     if property_validity_result is not None:
         return property_validity_result
+    mvc_first_law_record: Optional[Dict[str, Any]] = None
+    if _inverse_design and engine_template_name == 'mvc_evaporator':
+        mvc_first_law_refusal, mvc_first_law_record = _universal_mvc_first_law_result(started=started, template_config=template_config, fractionation=fractionation, model_family=template_spec.family, design_targets=design_targets)
+        if mvc_first_law_refusal is not None:
+            return mvc_first_law_refusal
     direct_rating_result = None
-    if not _inverse_design:
-        direct_rating_result = _modified_asm2d_mbr_rating_direct_result(started=started, engine_template_name=engine_template_name, template_config=template_config, design_targets=design_targets, fractionation=fractionation, kinetics_record=kinetics_record)
+    from watertap_engine_mcp.solver.carbon_tn_hold import CARBON_TN_HOLD_TARGET
+    from watertap_engine_mcp.solver.was_hold import WAS_HOLD_TARGET
+    hold_spec = design_targets.get(WAS_HOLD_TARGET)
+    carbon_hold_spec = design_targets.get(CARBON_TN_HOLD_TARGET)
+    if carbon_hold_spec is not None:
+        direct_rating_result = _direct_rating_with_carbon_tn_hold(carbon_hold_spec, inverse_design=_inverse_design, was_hold=hold_spec is not None, started=started, engine_template_name=engine_template_name, template_config=template_config, design_targets=design_targets, fractionation=fractionation, kinetics_record=kinetics_record, influent_iss=influent_iss)
+    elif not _inverse_design and hold_spec is None:
+        direct_rating_result = _modified_asm2d_mbr_rating_direct_result(started=started, engine_template_name=engine_template_name, template_config=template_config, design_targets=design_targets, fractionation=fractionation, kinetics_record=kinetics_record, influent_iss=influent_iss)
+    elif hold_spec is not None:
+        direct_rating_result = _direct_rating_with_was_hold(hold_spec, inverse_design=_inverse_design, started=started, engine_template_name=engine_template_name, template_config=template_config, design_targets=design_targets, fractionation=fractionation, kinetics_record=kinetics_record, influent_iss=influent_iss)
     if direct_rating_result is not None:
         return direct_rating_result
     stated_reaction_config = session_reaction_config(design_targets.get(REACTION_CONFIG_TARGET))
     if stated_reaction_config is not None:
         template_config[REACTION_CONFIG_TARGET] = stated_reaction_config
+    if _stated_reaeration_volume(template_config.get('reaeration_volume_m3')) is not None:
+        report = _universal_infeasibility_report(model_family=template_spec.family, solver_status='not_started', termination_condition='reaeration_zone_rates_on_the_direct_path', message=f'a re-aeration zone is built on the direct ModifiedASM2d rating of {engine_template_name} only (model_variant modified_asm2d and a stated waste_flow_m3_d or waste_flow_hold, RAS and MLR); the generic pipeline would drop it ({POST_ANOXIC_REAERATION_RULE}).', remediation=['Rate on the direct path at a stated WAS flow (or its hold), RAS and MLR.'], diagnostic_basis={'topology_template': template_spec.name, 'inverse_design': bool(_inverse_design)})
+        return _universal_empty_result(status='infeasible_structured', solve_seconds=time.monotonic() - started, diagnostics={'direct_rating_path': 'reaeration_zone_not_built'}, report=report)
+    if design_targets.get(RAS_RETURN_TARGET) is not None:
+        report = _universal_infeasibility_report(model_family=template_spec.family, solver_status='not_started', termination_condition='ras_return_target_rates_on_the_direct_path', message=f'{RAS_RETURN_TARGET} is routed on the direct ModifiedASM2d rating of {MBR_POST_NATIVE_TEMPLATE} only (model_variant modified_asm2d, a stated waste_flow_m3_d or waste_flow_hold, RAS and MLR); the generic pipeline would drop it ({MBR_RETURN_TO_AERATION_RULE}).', remediation=['Rate on the direct path, or state no ras_return_target (the return to the pre-anoxic zone).'], diagnostic_basis={'topology_template': template_spec.name, 'inverse_design': bool(_inverse_design)})
+        return _universal_empty_result(status='infeasible_structured', solve_seconds=time.monotonic() - started, diagnostics={'template': template_spec.name, 'direct_rating_path': 'not_taken'}, report=report)
     if design_targets.get(SIDE_FEEDS_TARGET) is not None:
         report = _universal_infeasibility_report(model_family=template_spec.family, solver_status='not_started', termination_condition='native_side_feeds_rate_on_the_direct_path', message=f'{SIDE_FEEDS_TARGET} is built on the direct ModifiedASM2d MBR rating only ({engine_template_name} with model_variant modified_asm2d, combined_mbr_recycle and a stated waste_flow_m3_d); the generic pipeline takes one feed and would drop it.', remediation=['Rate on the direct path, or dose the reagent with the feed.'], diagnostic_basis={'topology_template': template_spec.name, 'inverse_design': bool(_inverse_design)})
+        return _universal_empty_result(status='infeasible_structured', solve_seconds=time.monotonic() - started, diagnostics={'template': template_spec.name, 'direct_rating_path': 'not_taken'}, report=report)
+    if design_targets.get(ANOXIC_OXYGEN_TARGET) is not None:
+        report = _universal_infeasibility_report(model_family=template_spec.family, solver_status='not_started', termination_condition='anoxic_reactor_oxygen_rates_on_the_direct_path', message=f"{ANOXIC_OXYGEN_TARGET} is built on the direct ModifiedASM2d MBR rating only ({engine_template_name} with model_variant modified_asm2d, combined_mbr_recycle and a stated waste_flow_m3_d); the generic pipeline's anoxic zone is unaerated and would drop it.", remediation=['Rate on the direct path, or state no anoxic_reactor_oxygen (the unaerated anoxic zone).'], diagnostic_basis={'topology_template': template_spec.name, 'inverse_design': bool(_inverse_design)})
         return _universal_empty_result(status='infeasible_structured', solve_seconds=time.monotonic() - started, diagnostics={'template': template_spec.name, 'direct_rating_path': 'not_taken'}, report=report)
     if design_targets.get(MEMBRANE_TANK_TARGET) is not None:
         report = _universal_infeasibility_report(model_family=template_spec.family, solver_status='not_started', termination_condition='membrane_tank_reactor_rates_on_the_direct_path', message=f'{MEMBRANE_TANK_TARGET} is built on the direct ModifiedASM2d MBR rating only ({engine_template_name} with model_variant modified_asm2d, combined_mbr_recycle and a stated waste_flow_m3_d); the generic pipeline has no membrane-tank reactor and would drop it.', remediation=['Rate on the direct path, or state no membrane_tank_reactor (the algebraic split).'], diagnostic_basis={'topology_template': template_spec.name, 'inverse_design': bool(_inverse_design)})
         return _universal_empty_result(status='infeasible_structured', solve_seconds=time.monotonic() - started, diagnostics={'template': template_spec.name, 'direct_rating_path': 'not_taken'}, report=report)
+    stated_clarifier_tss = _universal_target_float(design_targets, *CLARIFIER_EFFLUENT_TSS_KEYS)
+    if engine_template_name in CLARIFIER_RATING_TEMPLATES and stated_clarifier_tss is not None:
+        report = _universal_infeasibility_report(model_family=template_spec.family, solver_status='not_started', termination_condition='clarifier_effluent_tss_rates_on_the_direct_path', message=f'a stated clarifier effluent TSS ({stated_clarifier_tss!r} mg/L) is held on the direct ModifiedASM2d fixed-volume rating only; {engine_template_name} here takes the generic pipeline (no stated waste_flow_m3_d, an inverse design or the plain ASM2d package), whose clarifier splits at fixed fractions and would ignore it ({CLARIFIER_TSS_DIRECT_ONLY_RULE}).', remediation=['State model_variant modified_asm2d, waste_flow_m3_d [m3/d], recycle_ratios ras and mlr and aerobic_stage_volumes_m3; hold an SRT target on the WAS flow: design_targets.waste_flow_hold (solver.was_hold.WAS_HOLD_RULE). Or state no effluent TSS.'], diagnostic_basis={'topology_template': template_spec.name, 'effluent_tss_mg_l': stated_clarifier_tss, 'inverse_design': bool(_inverse_design)})
+        return _universal_empty_result(status='infeasible_structured', solve_seconds=time.monotonic() - started, diagnostics={'template': template_spec.name, 'direct_rating_path': 'not_taken'}, report=report)
+    stated_waste_flow = _universal_target_float(design_targets, 'waste_flow_m3_d', 'qwas_m3d', 'Qwas_m3d', 'was_flow_m3_d')
+    if engine_template_name.startswith('asm2d') and (not _inverse_design) and (stated_waste_flow is not None):
+        report = _universal_infeasibility_report(model_family=template_spec.family, solver_status='not_started', termination_condition='stated_waste_flow_rates_on_the_direct_path', message=f"a stated waste_flow_m3_d ({stated_waste_flow!r} m3/d) is bound on the direct ModifiedASM2d fixed-volume rating only ({sorted(DIRECT_FIXED_VOLUME_RATING_TEMPLATES)} with model_variant modified_asm2d); {engine_template_name} here takes the generic pipeline, which wastes at target_srt_days or the template's default waste split and would ignore it ({STATED_WASTE_FLOW_DIRECT_ONLY_RULE}).", remediation=['Rate on a direct-path template, or state target_srt_days and no waste_flow_m3_d.'], diagnostic_basis={'topology_template': template_spec.name, 'waste_flow_m3_d': stated_waste_flow})
+        return _universal_empty_result(status='infeasible_structured', solve_seconds=time.monotonic() - started, diagnostics={'template': template_spec.name, 'direct_rating_path': 'not_taken'}, report=report)
+    if engine_template_name == UCT_MBR_TEMPLATE:
+        report = _universal_infeasibility_report(model_family=template_spec.family, solver_status='not_started', termination_condition='uct_mbr_rates_on_the_direct_path', message=f'{UCT_MBR_TEMPLATE} rates on the direct ModifiedASM2d fixed-volume path only; the generic ASM2d pipeline (target SRT, no stated WAS flow, or the ASM2d package) does not build it.', remediation=["State model_variant modified_asm2d, waste_flow_m3_d [m3/d], reactor_volumes_m3 Anaerobic / Anoxic / Aerobic (and Deoxygenation where one is) and aerobic_stage_volumes_m3 [m3]; hold an SRT target on the WAS flow: design_targets.waste_flow_hold (solver.was_hold.WAS_HOLD_RULE), or the walk's SRT hold."], diagnostic_basis={'topology_template': template_spec.name, 'inverse_design': bool(_inverse_design)})
+        return _universal_empty_result(status='infeasible_structured', solve_seconds=time.monotonic() - started, diagnostics={'template': template_spec.name, 'direct_rating_path': 'not_taken'}, report=report)
     if engine_template_name == 'asm2d_mbr_aerobic':
-        report = _universal_infeasibility_report(model_family=template_spec.family, solver_status='not_started', termination_condition='aerobic_only_mbr_rates_on_the_direct_path', message='asm2d_mbr_aerobic rates on the direct ModifiedASM2d fixed-volume path only; the generic ASM2d pipeline (target SRT, no stated WAS flow) does not build it.', remediation=["State model_variant modified_asm2d, waste_flow_m3_d [m3/d] and aerobic_stage_volumes_m3 [m3]; hold an SRT target on the WAS flow outside the solve (the walk's SRT hold)."], diagnostic_basis={'topology_template': template_spec.name, 'inverse_design': bool(_inverse_design)})
+        report = _universal_infeasibility_report(model_family=template_spec.family, solver_status='not_started', termination_condition='aerobic_only_mbr_rates_on_the_direct_path', message='asm2d_mbr_aerobic rates on the direct ModifiedASM2d fixed-volume path only; the generic ASM2d pipeline (target SRT, no stated WAS flow) does not build it.', remediation=["State model_variant modified_asm2d, waste_flow_m3_d [m3/d] and aerobic_stage_volumes_m3 [m3]; hold an SRT target on the WAS flow: design_targets.waste_flow_hold (solver.was_hold.WAS_HOLD_RULE), or the walk's SRT hold."], diagnostic_basis={'topology_template': template_spec.name, 'inverse_design': bool(_inverse_design)})
         return _universal_empty_result(status='infeasible_structured', solve_seconds=time.monotonic() - started, diagnostics={'template': template_spec.name, 'direct_rating_path': 'not_taken'}, report=report)
     session_id = f'{plant_slug or project_ref or 'universal'}-{template_spec.name}-{uuid.uuid4()}'
     created = (apply_design_template if _inverse_design else apply_template)(engine_template_name, session_id=session_id, template_config=template_config, name=f'{template_spec.name}:{feedstock_spec.name}')
@@ -5150,6 +6375,8 @@ def _solve_flowsheet(topology_template: str, feedstock_class: str, plant_flow_kl
             return _universal_empty_result(status='infeasible_structured', solve_seconds=time.monotonic() - started, diagnostics=feed_result, report=report)
     solver_options = {'tol': 1e-06, 'acceptable_tol': 1e-06, 'bound_relax_factor': 1e-08, 'max_iter': 3000}
     job_payload = build_and_solve(session_id=session_id, solver=solver, solver_options=solver_options, project_ref=project_ref, plant_slug=plant_slug, workflow_run_id=workflow_run_id, max_wall_time_s=convergence_budget_seconds)
+    if job_payload.get('status') == 'refused' and job_payload.get('nothing_ran'):
+        return job_payload
     if 'error' in job_payload:
         report = _universal_infeasibility_report(model_family=template_spec.family, solver_status='build_error', termination_condition='pipeline_submission_failed', message=str(job_payload['error']), remediation=['Fix the session build errors reported by the WaterTAP server-owned pipeline.'], diagnostic_basis={'job_payload': job_payload})
         return _universal_empty_result(status='infeasible_structured', solve_seconds=time.monotonic() - started, diagnostics=job_payload, report=report)
@@ -5191,6 +6418,8 @@ def _solve_flowsheet(topology_template: str, feedstock_class: str, plant_flow_kl
         base_diagnostics['ro_train_geometry'] = ro_train_geometry
     if mvc_feed_basis is not None:
         base_diagnostics['mvc_feed_basis'] = mvc_feed_basis
+    if mvc_first_law_record is not None:
+        base_diagnostics['mvc_first_law'] = mvc_first_law_record
     pressure_reference = _asm2d_pressure_reference_payload(session)
     if not pressure_reference and isinstance(job_result, dict):
         pressure_reference = job_result.get('asm2d_pressure_reference') if isinstance(job_result.get('asm2d_pressure_reference'), dict) else {}
@@ -5322,6 +6551,8 @@ def solve_designed_graph(designed_graph: Dict[str, Any], template_config: Option
         return _universal_empty_result(status='infeasible_structured', solve_seconds=time.monotonic() - started, diagnostics={'topology_source': TOPOLOGY_SOURCE_DESIGNED_GRAPH, **built}, report=report)
     solver_options = {'tol': 1e-06, 'acceptable_tol': 1e-06, 'bound_relax_factor': 1e-08, 'max_iter': 3000}
     job_payload = build_and_solve(session_id=session_id, solver=solver, solver_options=solver_options, project_ref=project_ref or None, plant_slug=plant_slug or None, workflow_run_id=workflow_run_id, max_wall_time_s=convergence_budget_seconds)
+    if job_payload.get('status') == 'refused' and job_payload.get('nothing_ran'):
+        return job_payload
     if 'error' in job_payload:
         report = _universal_infeasibility_report(model_family='asm2d', solver_status='build_error', termination_condition='pipeline_submission_failed', message=str(job_payload['error']), remediation=['Fix the session build errors reported by the WaterTAP pipeline.'], diagnostic_basis={'job_payload': job_payload})
         return _universal_empty_result(status='infeasible_structured', solve_seconds=time.monotonic() - started, diagnostics={'topology_source': TOPOLOGY_SOURCE_DESIGNED_GRAPH, **job_payload}, report=report)
@@ -5389,11 +6620,11 @@ def build_from_simulation_seeds(simulation_seeds: List[Dict[str, Any]], session_
     for unit_spec in spec.get('units', []):
         unit = session.add_unit(unit_spec['unit_id'], unit_spec['unit_type'], unit_spec.get('config', {}), role=unit_spec.get('role'), role_stage_index=unit_spec.get('role_stage_index'), role_group=unit_spec.get('role_group'))
         if unit_spec.get('engineering_inputs'):
-            unit.engineering_inputs.update(unit_spec['engineering_inputs'])
+            unit.engineering_inputs.update(_engineering_inputs_to_storage(session, unit_spec['unit_id'], unit_spec['engineering_inputs']))
     for conn_spec in spec.get('connections', []):
         session.add_connection(conn_spec['src_unit'], conn_spec['src_port'], conn_spec['dest_unit'], conn_spec['dest_port'], translator_id=conn_spec.get('translator_id'), tear_stream=bool(conn_spec.get('tear_stream', False)), tear_rationale=conn_spec.get('tear_rationale'))
     for fix in spec.get('dof_fixes', []):
-        session.fix_variable(fix['unit_id'], fix['var_name'], fix['value'])
+        session.fix_variable(fix['unit_id'], fix['var_name'], fix['value'], native=True)
     for scale in spec.get('scaling_factors', []):
         session.set_scaling_factor(scale['unit_id'], scale['var_name'], scale['factor'])
     for feed_unit, feed_state in spec.get('feed_states', {}).items():
@@ -5479,7 +6710,8 @@ def build_from_topology(topology: Dict[str, Any], session_id: Optional[str]=None
         for unit_spec in topology.get('units', []):
             unit_id = _required_text(unit_spec, 'unit_id', 'id')
             for var_name, value in (unit_spec.get('fixed_vars') or {}).items():
-                session.fix_variable(unit_id, var_name, value)
+                stored, _ = _declared_fix_to_storage(session, unit_id, var_name, value)
+                session.fix_variable(unit_id, var_name, stored)
             for var_name, factor in (unit_spec.get('scaling_factors') or {}).items():
                 session.set_scaling_factor(unit_id, var_name, factor)
         session_manager.save(session)
@@ -6563,6 +7795,11 @@ def build_and_solve(session_id: str, solver: Optional[str]=None, solver_options:
         params = {'run_full_pipeline': True, 'solver': selected_solver, 'detected_problem_type': problem_type, 'solver_options': merged_solver_options, 'session_storage_dir': str(session_manager.storage_dir), 'session_snapshot': session.to_dict(), 'project_ref': session.config.runtime_metadata.get('project_ref'), 'plant_slug': session.config.runtime_metadata.get('plant_slug'), 'workflow_run_id': session.config.runtime_metadata.get('workflow_run_id'), 'mcp_outputs_dir': session.config.runtime_metadata.get('mcp_outputs_dir'), 'max_wall_time_s': int(max_wall_time_s), 'allow_near_feasible_asm2d': allow_near_feasible_asm2d}
         try:
             job = job_manager.submit(session_id, 'solve', params)
+        except JobStartRefused as refused:
+            session.status = prior_status
+            session.config.runtime_metadata = prior_runtime_metadata
+            session_manager.save(session)
+            return {**refused.refusal, 'session_id': session_id}
         except RuntimeError as exc:
             session.status = prior_status
             session.config.runtime_metadata = prior_runtime_metadata
@@ -7487,7 +8724,11 @@ def _apply_flowsheet_perturbations(session: FlowsheetSession, perturbed_inputs: 
             if unit is None or not isinstance(overrides, dict):
                 continue
             for var_name, value in overrides.items():
-                unit.fixed_vars[var_name] = float(value)
+                if var_name in unit.native_fixed_vars:
+                    unit.fixed_vars[var_name] = float(value)
+                else:
+                    stored, _ = _declared_fix_to_storage(session, unit_id, var_name, float(value))
+                    unit.fixed_vars[var_name] = stored
             applied_fixed[unit_id] = dict(overrides)
         if applied_fixed:
             applied['fixed_vars'] = applied_fixed
@@ -7690,7 +8931,7 @@ def evaluate_flowsheet(session_id: str, perturbed_inputs: Optional[Dict[str, Any
     try:
         base = session_manager.load(session_id)
     except FileNotFoundError:
-        return {'converged': False, 'status': 'session_not_found', 'error_message': f"Session '{session_id}' not found"}
+        return {'converged': False, 'status': 'session_not_found', 'error_message': f"Session '{session_id}' not found", **_evaluation_failure_fields('model_construction', 'SESSION_NOT_FOUND', optimization_ran=False)}
     clone = _clone_session_object(base, include_results=False)
     perturbations_applied = _apply_flowsheet_perturbations(clone, perturbed_inputs)
     try:
@@ -7698,7 +8939,7 @@ def evaluate_flowsheet(session_id: str, perturbed_inputs: Optional[Dict[str, Any
         model = builder.build()
         units = builder.get_units()
     except Exception as exc:
-        return {'converged': False, 'status': 'build_error', 'error_message': str(exc), 'perturbations_applied': perturbations_applied}
+        return {'converged': False, 'status': 'build_error', 'error_message': str(exc), 'perturbations_applied': perturbations_applied, **_evaluation_failure_fields('model_construction', 'MODEL_BUILD_FAILED', optimization_ran=False)}
     warm_started = 0
     warm_start_source = None
     if warm_start_values:
@@ -7722,14 +8963,18 @@ def evaluate_flowsheet(session_id: str, perturbed_inputs: Optional[Dict[str, Any
     else:
         skip_initialization_effective = bool(skip_initialization)
     config = PipelineConfig(solver=solver or effective_solver_options.get('solver', 'ipopt'), solver_options=effective_solver_options, max_wall_time_s=int(max_wall_time_s), allow_near_feasible_asm2d=allow_near_feasible_asm2d, skip_initialization=skip_initialization_effective)
+    pipeline = None
     try:
         pipeline = HygienePipeline(model, config, units=units, session=clone)
         result = pipeline.run_all()
     except Exception as exc:
-        return {'converged': False, 'status': 'solve_error', 'error_message': str(exc), 'perturbations_applied': perturbations_applied, 'warm_started_variables': warm_started}
+        history = list(getattr(pipeline, 'history', None) or [])
+        ran = _evaluation_optimization_ran(history)
+        return {'converged': False, 'status': 'solve_error', 'error_message': str(exc), 'perturbations_applied': perturbations_applied, 'warm_started_variables': warm_started, **_evaluation_failure_fields('solver_error' if ran else 'initialization' if history else 'model_construction', 'PIPELINE_EXCEPTION', optimization_ran=ran)}
     details = result.details if isinstance(result.details, dict) else {}
     solve_result = details.get('solve_result') if isinstance(details.get('solve_result'), dict) else {}
-    termination = solve_result.get('termination_condition') or details.get('termination_condition')
+    stage_result = details.get('stage_result') if isinstance(details.get('stage_result'), dict) else {}
+    termination = solve_result.get('termination_condition') or details.get('termination_condition') or stage_result.get('termination_condition')
     pipeline_state = getattr(getattr(result, 'state', None), 'value', None)
     optimal = bool(result.success and termination == 'optimal')
     near_feasible_accepted = _detect_near_feasible_accepted(details)
@@ -7743,7 +8988,13 @@ def evaluate_flowsheet(session_id: str, perturbed_inputs: Optional[Dict[str, Any
     else:
         solution_quality = 'infeasible_structured'
         residual_basis = None
-    payload: Dict[str, Any] = {'converged': converged, 'optimal': optimal, 'near_feasible_accepted': near_feasible_accepted, 'solution_quality': solution_quality, 'residual_basis': residual_basis, 'status': 'optimal' if optimal else 'near_feasible' if converged and near_feasible_accepted else details.get('convergence_status') or ('converged' if converged else 'not_optimal'), 'termination_condition': termination, 'pipeline_state': pipeline_state, 'perturbations_applied': perturbations_applied, 'warm_started_variables': warm_started, 'warm_start_source': warm_start_source, 'skip_initialization': skip_initialization_effective, 'warnings': list(getattr(result, 'warnings', []) or [])}
+    history = list(getattr(pipeline, 'history', None) or [])
+    if converged:
+        failure_fields = _evaluation_failure_fields(None, None, optimization_ran=_evaluation_optimization_ran(history))
+    else:
+        failed_stage, reason_code, ran = _classify_evaluation_failure(result, details, history)
+        failure_fields = _evaluation_failure_fields(failed_stage, reason_code, optimization_ran=ran)
+    payload: Dict[str, Any] = {'converged': converged, 'optimal': optimal, 'near_feasible_accepted': near_feasible_accepted, 'solution_quality': solution_quality, 'residual_basis': residual_basis, **failure_fields, 'status': 'optimal' if optimal else 'near_feasible' if converged and near_feasible_accepted else details.get('convergence_status') or ('converged' if converged else 'not_optimal'), 'termination_condition': termination, 'pipeline_state': pipeline_state, 'perturbations_applied': perturbations_applied, 'warm_started_variables': warm_started, 'warm_start_source': warm_start_source, 'skip_initialization': skip_initialization_effective, 'warnings': list(getattr(result, 'warnings', []) or [])}
     if converged:
         try:
             payload['kpis'] = extract_solved_kpis(model, units)
@@ -7754,6 +9005,82 @@ def evaluate_flowsheet(session_id: str, perturbed_inputs: Optional[Dict[str, Any
     else:
         payload['kpis'] = None
     return payload
+EVALUATION_FAILURE_STAGE_RULE = 'evaluate_flowsheet states failed_stage, optimization_ran, reason_code and point_status; only failed_stage solver_infeasible is an infeasible point, every other failure is unevaluated, and neither carries KPIs'
+EVALUATION_FAILED_STAGES = ('model_construction', 'scaling', 'initialization', 'solver_error', 'solver_infeasible')
+_SOLVER_RAN_STATES = ('solving', 'progressive_tightening', 'relaxed_solve', 'optimization_solve')
+_TERMINATION_REASON_CODES = {'infeasible': 'SOLVER_INFEASIBLE', 'locallyinfeasible': 'SOLVER_INFEASIBLE', 'maxiterations': 'SOLVER_MAX_ITERATIONS', 'maxtimelimit': 'SOLVER_TIME_LIMIT', 'maxevaluations': 'SOLVER_MAX_EVALUATIONS', 'unbounded': 'SOLVER_UNBOUNDED', 'other': 'SOLVER_TERMINATION_OTHER'}
+
+def _evaluation_failure_fields(failed_stage: Optional[str], reason_code: Optional[str], *, optimization_ran: bool) -> Dict[str, Any]:
+    if failed_stage is not None and failed_stage not in EVALUATION_FAILED_STAGES:
+        raise ValueError(f'unknown evaluation failed_stage {failed_stage!r}')
+    point_status = 'accepted' if failed_stage is None else 'infeasible' if failed_stage == 'solver_infeasible' else 'unevaluated'
+    fields: Dict[str, Any] = {'failed_stage': failed_stage, 'optimization_ran': bool(optimization_ran), 'reason_code': _sanitized_reason_code(reason_code) if reason_code else None, 'point_status': point_status}
+    if failed_stage is not None:
+        fields['kpis'] = None
+        fields['solution_quality'] = 'infeasible_structured'
+    return fields
+
+def _sanitized_reason_code(code: str) -> str:
+    """Upper snake, letters/digits/underscore only, at most 64 characters (no paths, no exception text)."""
+    cleaned = re.sub('[^A-Z0-9]+', '_', str(code).upper()).strip('_')[:64].strip('_')
+    return cleaned or 'UNSPECIFIED'
+
+def _evaluation_optimization_ran(history: List[Any]) -> bool:
+    """True when a hygiene-pipeline stage that invokes the flowsheet solver ran (not the unavailable-solver stub)."""
+    for entry in history:
+        state = getattr(getattr(entry, 'state', None), 'value', None)
+        if state not in _SOLVER_RAN_STATES:
+            continue
+        if state == 'solving' and getattr(entry, 'message', '') == 'WaterTAP not available':
+            continue
+        return True
+    return False
+
+def _termination_reason_code(termination: Any, prefix: str='SOLVER') -> str:
+    key = re.sub('[^a-z]', '', str(termination or '').lower())
+    code = _TERMINATION_REASON_CODES.get(key)
+    if code is not None:
+        return code.replace('SOLVER', prefix, 1)
+    return f'{prefix}_TERMINATION_{_sanitized_reason_code(termination or 'unknown')}'
+
+def _classify_evaluation_failure(result: Any, details: Dict[str, Any], history: List[Any]) -> Tuple[str, str, bool]:
+    """``(failed_stage, reason_code, optimization_ran)`` of an unaccepted hygiene-pipeline result."""
+    ran = _evaluation_optimization_ran(history)
+    stage = details.get('failed_stage')
+    stage_result = details.get('stage_result') if isinstance(details.get('stage_result'), dict) else {}
+    message = str(getattr(result, 'message', '') or '')
+    if stage is None:
+        if details.get('geometry_contract_error') or details.get('geometry_identity') == 'failed':
+            return ('solver_infeasible' if ran else 'model_construction', 'RATING_GEOMETRY_CONTRACT_FAILED', ran)
+        if ran:
+            return ('solver_infeasible', 'PIPELINE_NOT_ACCEPTED', ran)
+        return ('model_construction', 'PIPELINE_NOT_ACCEPTED', ran)
+    if stage == 'DOF Check':
+        lowered = message.lower()
+        code = 'DOF_UNDERSPECIFIED' if 'underspecified' in lowered else 'DOF_OVERSPECIFIED' if 'overspecified' in lowered else 'DOF_CHECK_FAILED'
+        return ('model_construction', code, False)
+    if stage == 'Scaling':
+        scaling = next((entry for entry in reversed(history) if getattr(getattr(entry, 'state', None), 'value', None) == 'scaling'), None)
+        returned_failure = isinstance(getattr(scaling, 'details', None), dict) and 'scaling_applications' in scaling.details
+        return ('scaling', 'CALCULATE_SCALING_FACTORS_FAILED' if returned_failure else 'SCALING_EXCEPTION', False)
+    if stage == 'Initialization':
+        return ('initialization', 'INITIALIZATION_FAILED', False)
+    if stage == 'Pre-solve Diagnostics':
+        return ('model_construction', 'PRE_SOLVE_DIAGNOSTICS_ERROR', False)
+    if stage == 'Post-solve Diagnostics':
+        return ('solver_infeasible', 'POST_SOLVE_CHECK_FAILED', ran)
+    termination = stage_result.get('termination_condition') or details.get('termination_condition')
+    if stage == 'Optimization':
+        if termination in ('optimization_exception', 'solver_error'):
+            return ('solver_error', 'OPTIMIZATION_SOLVER_EXCEPTION', ran)
+        return ('solver_infeasible', _termination_reason_code(termination, 'OPTIMIZATION'), ran)
+    if not ran:
+        return ('solver_error', 'SOLVER_UNAVAILABLE', False)
+    if termination == 'solver_error':
+        return ('solver_error', 'SOLVER_EXCEPTION', ran)
+    if details.get('adm1_ph_target_guard') or stage_result.get('adm1_ph_target_guard'):
+        return ('solver_infeasible', 'ADM1_PH_TARGET_OUTSIDE_HEALTHY_BASIN', ran)
+    return ('solver_infeasible', _termination_reason_code(termination), ran)
 
 def _detect_near_feasible_accepted(details: Any) -> bool:
     """Return True if the hygiene-pipeline result accepted a near-feasible solve.

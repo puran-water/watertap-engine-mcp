@@ -23,6 +23,19 @@ def require_number(value, field, unit, unit_type):
     if not math.isfinite(number) or number <= 0 or (unit == 'count' and (not number.is_integer())) or (unit == 'fraction' and number > 1):
         raise RatingGeometryError(f'{unit_type}: missing or invalid {field} [{unit}]; stage (b) heuristic sizing must supply a finite positive specification and its sizing reference.')
     return number
+RETAINED_RETENTION_FIELDS = ('recycle_ratio', 'particulate_passage', 'waste_flow_m3_per_day')
+
+def require_nonnegative(value, field, unit, unit_type):
+    """A finite non-negative stage-(b) specification (a retention input that is zero only in the reduced case)."""
+    if isinstance(value, bool):
+        value = None
+    try:
+        number = float(value)
+    except (ValueError, TypeError):
+        number = float('nan')
+    if not math.isfinite(number) or number < 0:
+        raise RatingGeometryError(f'{unit_type}: missing or invalid {field} [{unit}]; stage (b) heuristic sizing must supply a finite non-negative specification and its sizing reference.')
+    return number
 
 def validate_bindings(values, evidence, unit_type):
     """Match every applicable geometry leaf to a resolved, unit-bearing output."""
@@ -50,7 +63,7 @@ def template_geometry(template_name, config):
 
     def need(field, unit):
         value = config.get(field)
-        kind = 'CSTR_Injection' if field.startswith('aerobic') else 'CSTR' if name.startswith('asm2d') else 'Separator: AnMBR membrane' if field == 'membrane_particulate_passage' else 'AnMBR retained-solids SRT' if field == 'target_srt_days' else 'AD' if name.startswith('adm1') else 'ReverseOsmosis0D' if name == 'ro_train' else 'Nanofiltration0D' if name == 'nf_softening' else 'Electrodialysis1D' if name.startswith('ed_') else 'Evaporator'
+        kind = 'CSTR_Injection' if field.startswith('aerobic') else 'CSTR' if name.startswith('asm2d') else 'Separator: AnMBR membrane' if field == 'membrane_particulate_passage' else 'OutletSettler/SludgeSplitter: low-rate retention' if field in RETAINED_RETENTION_FIELDS else 'AnMBR retained-solids SRT' if field == 'target_srt_days' else 'AD' if name.startswith('adm1') else 'ReverseOsmosis0D' if name == 'ro_train' else 'Nanofiltration0D' if name == 'nf_softening' else 'Electrodialysis1D' if name.startswith('ed_') else 'Evaporator'
         values[field] = (require_number(value, field, unit, f'{name} ({kind})'), unit)
     if name.startswith('asm2d'):
         if name == 'asm2d_mbr_aerobic':
@@ -58,9 +71,17 @@ def template_geometry(template_name, config):
                 raise RatingGeometryError(f'{name}: the aerobic-only MBR has no anoxic zone; stage (b) supplies anoxic_volume_m3 {config.get('anoxic_volume_m3')!r} [m3] (an MLE block rates on asm2d_mbr)')
         else:
             need('anoxic_volume_m3', 'm3')
+        if name == 'asm2d_uct_mbr':
+            need('anaerobic_volume_m3', 'm3')
+            deoxygenation = config.get('deoxygenation_volume_m3')
+            if deoxygenation is not None and (not (not isinstance(deoxygenation, bool) and isinstance(deoxygenation, (int, float)) and math.isfinite(deoxygenation) and (deoxygenation == 0))):
+                need('deoxygenation_volume_m3', 'm3')
         need('aerobic_volume_m3', 'm3')
         if name.endswith('_post'):
             need('post_anoxic_volume_m3', 'm3')
+            reaeration = config.get('reaeration_volume_m3')
+            if reaeration is not None and (not (not isinstance(reaeration, bool) and isinstance(reaeration, (int, float)) and math.isfinite(reaeration) and (reaeration == 0))):
+                values['reaeration_volume_m3'] = (require_number(reaeration, 'reaeration_volume_m3', 'm3', f'{name} (CSTR_Injection)'), 'm3')
         stages = config.get('aerobic_stage_volumes_m3')
         if stages is not None:
             if not isinstance(stages, list) or not stages:
@@ -80,6 +101,16 @@ def template_geometry(template_name, config):
             need('headspace_wetted_area_m2', 'm2')
         elif config.get('headspace_wetted_area_m2') is not None or 'headspace_wetted_area_m2' in (config.get('seed_bindings') or {}):
             raise RatingGeometryError(f"{name}: stage (b) supplies headspace_wetted_area_m2 [m2] but no oxidant_inlet is stated; the wetted area is the micro-aeration variant's geometry and would be dropped.")
+        if name == 'adm1_cstr_retained':
+            need('particulate_passage', 'fraction')
+            for field, unit in (('recycle_ratio', 'ratio'), ('waste_flow_m3_per_day', 'm3/d')):
+                values[field] = (require_nonnegative(config.get(field), field, unit, f'{name} (OutletSettler/SludgeSplitter: low-rate retention)'), unit)
+            if (values['recycle_ratio'][0] == 0) != (values['waste_flow_m3_per_day'][0] == 0):
+                raise RatingGeometryError(f'{name}: recycle_ratio [ratio] and waste_flow_m3_per_day [m3/d] are zero only together (the template reduced to adm1_cstr); stage (b) states both')
+        else:
+            carried = sorted((field for field in RETAINED_RETENTION_FIELDS if field in (config.get('seed_bindings') or {}) or config.get(field) is not None))
+            if carried:
+                raise RatingGeometryError(f"{name}: stage (b) supplies a low-rate digester's retention ({', '.join(carried)}) that {name} cannot represent; rate adm1_cstr_retained, never a digester that silently drops it.")
         membrane_fields = ('membrane_particulate_passage',)
         if name == 'adm1_anmbr':
             need('membrane_particulate_passage', 'fraction')
@@ -187,6 +218,46 @@ def _bind_srt_target(target_srt_days, session_spec):
     if not math.isclose(compiled, float(target_srt_days), rel_tol=1e-12, abs_tol=1e-12):
         raise RatingGeometryError(f'{constraint.get('name')}: compiled SRT target {compiled} d differs from stage (b) target_srt_days={target_srt_days}')
     return {'unit_id': constraint.get('waste_unit'), 'var_name': None, 'kind': 'process_constraint_target', 'constraint': constraint.get('name'), 'value': compiled, 'unit_type': 'retained-solids SRT closure', 'source_field': 'target_srt_days', 'unit': 'd'}
+
+def _bind_retention(inputs, session_spec):
+    """adm1_cstr_retained: the compiled outlet settler and sludge splitter must carry the stage-(b) retention exactly.
+
+    With feed Q, recycle R, waste W and passage p (``templates.adm1.RetainedCSTRDigestionConfig``): every soluble
+    overflow split (the solvent's first) is c_s = (Q - W) / (Q (1 + R)), every particulate one c_s x p, and the waste
+    split W / (R Q + W). The reduced template (R = W = 0) compiles no settler or splitter, and must not.
+    """
+    q = float((session_spec.get('design_parameters') or {}).get('feed_flow_m3_per_day') or 0.0)
+    r, p, w = (float(inputs[k]) for k in ('recycle_ratio', 'particulate_passage', 'waste_flow_m3_per_day'))
+    roles = {u['unit_id']: getattr(u.get('role'), 'value', u.get('role', '')) for u in session_spec['units']}
+    settlers = [uid for uid, role in roles.items() if role == 'anaerobic_thickener']
+    splitters = [uid for uid, role in roles.items() if role == 'anaerobic_recuperation']
+    if r == 0 and w == 0:
+        if settlers or splitters:
+            raise RatingGeometryError('adm1_cstr_retained: no recycle and no waste compiles no settler or splitter')
+        return [{'unit_id': None, 'var_name': None, 'kind': 'reduced_to_adm1_cstr', 'value': 0.0, 'unit_type': 'adm1_cstr_retained', 'source_field': field, 'unit': unit} for field, unit in (('recycle_ratio', 'ratio'), ('waste_flow_m3_per_day', 'm3/d'))]
+    if len(settlers) != 1 or len(splitters) != 1 or (not q > 0):
+        raise RatingGeometryError(f'adm1_cstr_retained: the retention needs one outlet settler, one sludge splitter and a positive feed flow; the compiled template has {len(settlers)}/{len(splitters)} at {q} m3/d')
+    soluble = (q - w) / (q * (1.0 + r))
+    expected = {'H2O': soluble}
+    rows = []
+    for fix in session_spec.get('dof_fixes', []):
+        index = _split_fraction_index(fix['var_name']) if fix['unit_id'] == settlers[0] else None
+        if index is None:
+            continue
+        outlet, component = index
+        want = soluble * p if component.startswith('X_') else soluble
+        if outlet != 'overflow' or not math.isclose(float(fix['value']), want, rel_tol=1e-12, abs_tol=1e-15):
+            raise RatingGeometryError(f'{settlers[0]} (Separator).{fix['var_name']}: compiled split {fix['value']} differs from stage (b) recycle_ratio / waste_flow_m3_per_day / particulate_passage = {want} on the overflow')
+        expected.pop(component, None)
+        rows.append({**fix, 'unit_type': 'Separator', 'source_field': 'particulate_passage' if component.startswith('X_') else 'recycle_ratio', 'unit': 'fraction'})
+    if expected or not any((row['source_field'] == 'particulate_passage' for row in rows)):
+        raise RatingGeometryError(f'{settlers[0]} (Separator): the compiled settler fixes no solvent or no particulate overflow split; the stage (b) retention was dropped')
+    waste = [fix for fix in session_spec.get('dof_fixes', []) if fix['unit_id'] == splitters[0] and fix['var_name'] == 'split_fraction[0,waste]']
+    want = w / (r * q + w)
+    if len(waste) != 1 or not math.isclose(float(waste[0]['value']), want, rel_tol=1e-12, abs_tol=1e-15):
+        raise RatingGeometryError(f'{splitters[0]} (Separator): the compiled waste split {[f['value'] for f in waste]} differs from stage (b) waste_flow_m3_per_day / (recycle_ratio x feed + waste) = {want}')
+    rows.append({**waste[0], 'unit_type': 'Separator', 'source_field': 'waste_flow_m3_per_day', 'unit': 'fraction'})
+    return rows
 _ED_GEOMETRY_FIELDS = {'cell_pair_num': None, 'cell_width': 'cell_width_m', 'cell_length': 'cell_length_m', 'channel_height': 'channel_height_m', 'spacer_porosity': 'spacer_porosity', 'membrane_thickness': 'membrane_thickness_m'}
 
 def bind_native_geometry(contract, session_spec):
@@ -235,6 +306,9 @@ def bind_native_geometry(contract, session_spec):
     if 'target_srt_days' in inputs:
         rows.append(_bind_srt_target(inputs['target_srt_days'], session_spec))
         consumed.add('target_srt_days')
+    if set(RETAINED_RETENTION_FIELDS) <= set(inputs):
+        rows.extend(_bind_retention(inputs, session_spec))
+        consumed.update(RETAINED_RETENTION_FIELDS)
     if not rows:
         raise RatingGeometryError('Rating compiled no fixed geometry from stage (b)')
     missing = set(inputs) - consumed
@@ -299,6 +373,8 @@ def verify_live_geometry(contract, units):
         raise RatingGeometryError('Rating lacks stage (b) native geometry identity evidence')
     for row in rows:
         if row.get('kind') == 'process_constraint_target':
+            continue
+        if row.get('kind') == 'reduced_to_adm1_cstr':
             continue
         unit = units.get(row['unit_id'])
         var = ComponentUID(row['var_name']).find_component_on(unit) if unit is not None else None

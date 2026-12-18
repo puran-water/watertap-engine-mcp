@@ -21,7 +21,7 @@ from .diagnostics import DiagnosticsRunner, build_solver_infeasibility_report
 from .dof_resolver import DOFResolver, DOFStatus
 from .initializer import FlowsheetInitializer
 from .recovery import RecoveryExecutor
-from .scaler import ScalingTools
+from .scaler import ADM1_SPLITTING_ROW_FAMILIES, ScalingTools
 _IPOPT_LINEAR_SOLVER_CACHE: Optional[str] = None
 
 def default_ipopt_linear_solver() -> str:
@@ -158,7 +158,7 @@ class HygienePipeline:
         return solver
 
     def _use_plain_ipopt_for_nonrecycle_adm1(self) -> bool:
-        'Use Pyomo IPOPT directly for NON-RECYCLE ADM1 digestion trains.'
+        """Use Pyomo IPOPT directly for NON-RECYCLE ADM1 digestion trains."""
         if not self._is_adm1_biological_model():
             return False
         try:
@@ -1195,6 +1195,11 @@ class HygienePipeline:
         retained_solids_units = {'Membrane', 'RetentateBleed', 'Thickener', 'SludgeSplitter'}
         return any((name in units for name in retained_solids_units))
 
+    def _adm1_splitting_rows_rescaled(self) -> bool:
+        """``solver.scaler.ADM1_SPLITTING_ROW_SCALING_RULE``: True for the retained kernel digester (its template's
+        ``adm1_family`` in ``ADM1_SPLITTING_ROW_FAMILIES``); every other ADM1 recycle family keeps its rows as they were."""
+        return self._adm1_design_parameters().get('adm1_family') in ADM1_SPLITTING_ROW_FAMILIES
+
     def _find_digester_unit(self) -> Optional[Any]:
         """Return the anaerobic-digester (AD) block to classify the basin on.
 
@@ -1312,6 +1317,7 @@ class HygienePipeline:
         bounded: List[str] = []
         seeded: List[str] = []
         overpressure_names: List[str] = []
+        held: List[str] = []
         for unit in self.get_units().values():
             if not (hasattr(unit, 'vapor_phase') and hasattr(unit, 'flow_vol_vap') and hasattr(unit, 'outlet_P')):
                 continue
@@ -1323,6 +1329,9 @@ class HygienePipeline:
                 try:
                     pressure = unit.vapor_phase[t].pressure
                 except Exception:
+                    continue
+                if pressure.fixed:
+                    held.append(pressure.name)
                     continue
                 try:
                     overpressure = None
@@ -1354,7 +1363,7 @@ class HygienePipeline:
                     seeded.append(pressure.name)
                 except Exception:
                     continue
-        payload = {'floor_Pa': floor_pa, 'bounded_pressure_variable_names': sorted(set(bounded)), 'headspace_overpressure_variable_names': sorted(set(overpressure_names)), 'seeded_pressure_variable_names': sorted(set(seeded)), 'mode': 'headspace_overpressure_reposed' if overpressure_names else 'seed_then_pre_solve_lower_bound'}
+        payload = {'floor_Pa': floor_pa, 'bounded_pressure_variable_names': sorted(set(bounded)), 'headspace_overpressure_variable_names': sorted(set(overpressure_names)), 'seeded_pressure_variable_names': sorted(set(seeded)), **({'held_pressure_variable_names': sorted(set(held))} if held else {}), 'mode': 'headspace_overpressure_reposed' if overpressure_names else 'seed_then_pre_solve_lower_bound'}
         if (bounded or overpressure_names) and self._session is not None:
             metadata = getattr(self._session.config, 'runtime_metadata', None)
             if isinstance(metadata, dict):
@@ -1790,7 +1799,7 @@ class HygienePipeline:
                 scaling_applications = self._scaler.get_last_scaling_applications()
                 if self._is_adm1_recycle_family():
                     include_gas_transfer_scaling = self._is_adm1_retained_solids_recycle_family()
-                    adm1_recycle_scaling = self._scaler.apply_adm1_material_balance_constraint_scaling(self._model, include_gas_transfer_scaling=include_gas_transfer_scaling)
+                    adm1_recycle_scaling = self._scaler.apply_adm1_material_balance_constraint_scaling(self._model, include_gas_transfer_scaling=include_gas_transfer_scaling, include_splitting_rows=self._adm1_splitting_rows_rescaled())
                     scaling_applications.append(asdict(adm1_recycle_scaling))
                 if self._is_asm2d_recycle_topology():
                     asm2d_multistage_scaling = self._scaler.apply_asm2d_recycle_pressure_changer_scaling(self._model)

@@ -40,6 +40,13 @@ def kernel_parameter_symbols(params) -> dict[str, Any]:
     factor (``kernel_rate_temperature_factor``, 1 until :meth:`KernelADM1ReactionParameterData.apply_rate_temperature`)."""
     factor = params.kernel_rate_temperature_factor
     return {name: params.kernel_parameter[name] * factor[name] if name in RATE_TEMPERATURE_PARAMETERS else params.kernel_parameter[name] for name in params.kernel_parameter_names}
+K_MOLAR_MASS = 39.1
+
+def potassium_mol_l(block):
+    """The kernel's K_M (mol/L) on ``block``: S_K over its molar mass, an expression of the STATE. Not the conc_mol_K Var
+    the charge balance reads: an uptake rate written on that Var stalled the adm1_cstr default seed's activity recovery
+    at its first step (maxIterations; strict-optimal on the state expression), while both are equal at a solution."""
+    return block.conc_mass_comp_ref['S_K'] / (pyo.units.kg / pyo.units.m ** 3) / K_MOLAR_MASS
 
 def _dimensionless_symbols(block) -> dict[str, Any]:
     mass = pyo.units.kg / pyo.units.m ** 3
@@ -50,6 +57,7 @@ def _dimensionless_symbols(block) -> dict[str, Any]:
     symbols['H_ion'] = 10 ** (-block.pH)
     symbols['NH3_M'] = block.conc_mol_nh3 / molar
     symbols['Na_M'] = block.sodium_mol_l / molar
+    symbols['K_M'] = potassium_mol_l(block)
     symbols['H2S_free_kg_S_m3'] = params.kernel_free_h2s_kg_S_m3
     symbols['competition_floor_kg_m3'] = params.kernel_numerical_floor['competition_floor_kg_m3']
     symbols['pao_ratio_floor_kg_m3'] = params.kernel_numerical_floor['pao_ratio_floor_kg_m3']

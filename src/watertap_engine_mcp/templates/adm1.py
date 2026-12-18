@@ -201,6 +201,83 @@ class AnaerobicContactDigestionConfig(ADM1DigestionConfig):
     def srt_consistent_waste_fraction(self) -> float:
         """Return the WAS split that satisfies the finite-SRT hydraulic balance."""
         return _srt_consistent_waste_fraction(feed_flow_m3_per_day=float(self.feed_flow_m3_per_day), volume_liquid_m3=float(self.volume_liquid_m3), target_srt_days=float(self.target_srt_days), soluble_clarified_fraction=float(self.thickener_soluble_overflow_fraction), particulate_clarified_fraction=float(self.thickener_particulate_overflow_fraction), fallback=float(self.waste_fraction))
+RETAINED_SRT_RULE = 'adm1_cstr_retained rates a stated sludge recycle ratio, outlet particulate passage and excess-sludge flow; the SRT is reported (reactor particulate inventory over the particulate that leaves in the effluent and the excess sludge), never set'
+
+@dataclass
+class RetainedCSTRDigestionConfig(ADM1DigestionConfig):
+    """adm1_cstr_retained: the shared-kernel completely mixed digester (KernelCSTRTemplate) with the anaerobic-contact
+    topology's outlet settler, sludge splitter, excess-sludge (waste) outlet and recycle tear.
+
+    Every retention input is a stage-(b) specification, never a default (HOUSE-ADM1-BENCHMARK-STAGEB-GEOMETRY-20260929):
+
+    * ``recycle_ratio`` R: the sludge recycle flow over the fresh feed flow (the BVF's internal sludge recycle pump);
+    * ``particulate_passage`` p: the outlet zone's effluent particulate concentration over the reactor's (1 = no
+      retention); the settler's particulate overflow split is the solvent overflow split x p;
+    * ``waste_flow_m3_per_day`` W: the excess-sludge flow drawn from the settler underflow, per train.
+
+    With the feed Q the hydraulics are exact: the digester passes Q (1 + R); the effluent is Q - W, so the settler's
+    solvent (and every soluble) overflow split is c_s = (Q - W) / (Q (1 + R)); the underflow R Q + W splits W to waste,
+    w = W / (R Q + W), and the rest recycles. Nothing targets the SRT (``RETAINED_SRT_RULE``).
+
+    R = 0 and W = 0 with p = 1 is the template REDUCED to adm1_cstr: no settler, splitter or recycle is built (the
+    parity case). Any other combination with R = 0 or W = 0 is refused: a recycle with nothing wasted retains solids
+    with no way out, and a waste with no recycle is not this topology.
+    """
+    recycle_ratio: Optional[float] = None
+    particulate_passage: Optional[float] = None
+    waste_flow_m3_per_day: Optional[float] = None
+
+    def retention_inputs(self) -> Dict[str, float]:
+        """The three stated retention inputs, validated (refused by name when absent, non-finite or out of domain)."""
+        named = {'recycle_ratio': self.recycle_ratio, 'particulate_passage': self.particulate_passage, 'waste_flow_m3_per_day': self.waste_flow_m3_per_day}
+        values: Dict[str, float] = {}
+        for name, value in named.items():
+            try:
+                number = float(value) if value is not None and (not isinstance(value, bool)) else float('nan')
+            except (TypeError, ValueError):
+                number = float('nan')
+            if not (number == number and abs(number) != float('inf')):
+                raise ValueError(f'adm1_cstr_retained: {name} is a stage-(b) specification; got {value!r} (a rating never invents its retention)')
+            values[name] = number
+        q = float(self.feed_flow_m3_per_day)
+        r, p, w = (values['recycle_ratio'], values['particulate_passage'], values['waste_flow_m3_per_day'])
+        if r < 0 or w < 0 or (not 0 < p <= 1):
+            raise ValueError(f'adm1_cstr_retained: recycle_ratio {r} and waste_flow_m3_per_day {w} are non-negative and particulate_passage {p} is in (0, 1]')
+        if r == 0 and w == 0:
+            if p != 1:
+                raise ValueError('adm1_cstr_retained: particulate_passage < 1 with no recycle and no waste retains solids with no way out (no steady state); the reduced template is p = 1')
+        elif r == 0 or w == 0:
+            raise ValueError(f'adm1_cstr_retained: recycle_ratio {r} with waste_flow_m3_per_day {w}: a sludge recycle with nothing wasted, or a waste with no recycle, is not this topology (both or neither)')
+        elif not w < q:
+            raise ValueError(f'adm1_cstr_retained: waste_flow_m3_per_day {w} must be below the feed {q} m3/d per train')
+        return values
+
+    def retention_reduced(self) -> bool:
+        """True where the stated retention is none at all (R = 0, W = 0, p = 1): the topology IS adm1_cstr."""
+        values = self.retention_inputs()
+        return values['recycle_ratio'] == 0 and values['waste_flow_m3_per_day'] == 0
+
+    def solids_clarified_fractions(self) -> tuple[float, float]:
+        """``(soluble, particulate)`` overflow split fractions of the outlet settler: c_s and c_s x p."""
+        values = self.retention_inputs()
+        q, r, w = (float(self.feed_flow_m3_per_day), values['recycle_ratio'], values['waste_flow_m3_per_day'])
+        soluble = (q - w) / (q * (1.0 + r))
+        return (soluble, soluble * values['particulate_passage'])
+
+    @property
+    def waste_fraction(self) -> float:
+        """The sludge splitter's waste split of the settler underflow: W / (R Q + W)."""
+        values = self.retention_inputs()
+        q, r, w = (float(self.feed_flow_m3_per_day), values['recycle_ratio'], values['waste_flow_m3_per_day'])
+        return w / (r * q + w)
+
+    def retention_hydraulics(self) -> Dict[str, Any]:
+        """The stated retention and the splits and flows it implies (m3/d, per train), with the rule."""
+        values = self.retention_inputs()
+        q, r, w = (float(self.feed_flow_m3_per_day), values['recycle_ratio'], values['waste_flow_m3_per_day'])
+        reduced = r == 0 and w == 0
+        soluble, particulate = (1.0, 1.0) if reduced else self.solids_clarified_fractions()
+        return {**values, 'reduced_to_adm1_cstr': reduced, 'feed_flow_m3_per_day': q, 'digester_flow_m3_per_day': q * (1.0 + r), 'effluent_flow_m3_per_day': q - w, 'recycle_flow_m3_per_day': r * q, 'settler_soluble_overflow_fraction': soluble, 'settler_particulate_overflow_fraction': particulate, 'waste_split_fraction': None if reduced else self.waste_fraction, 'srt': RETAINED_SRT_RULE}
 
 @dataclass
 class TwoStageDigestionConfig(ADM1DigestionConfig):
@@ -271,7 +348,7 @@ def _adm1_envelope_technology(config: ADM1DigestionConfig) -> Optional[str]:
     """
     if isinstance(config, EGSBDigestionConfig):
         return 'egsb'
-    if isinstance(config, (AnMBRDigestionConfig, AnaerobicContactDigestionConfig, TwoStageDigestionConfig)):
+    if isinstance(config, (AnMBRDigestionConfig, AnaerobicContactDigestionConfig, TwoStageDigestionConfig, RetainedCSTRDigestionConfig)):
         return None
     if getattr(config, 'reactor_height_m', None) is not None:
         return 'uasb'
@@ -437,6 +514,20 @@ class ADM1TemplateUnits:
         return None
 FIELD_ROLES = {'feed': UnitRole.FEED, 'digester': UnitRole.ANAEROBIC_METHANOGENIC, 'effluent': UnitRole.PRODUCT_EFFLUENT, 'biogas': UnitRole.ANAEROBIC_GAS_PHASE}
 
+def separator_components(property_package: PropertyPackageType) -> tuple:
+    """Every component a componentFlow separator on ``property_package`` splits: the solvent, the package's solutes and
+    the strong-ion pseudo-components. ``MODIFIED_ADM1_FULL_COMPONENTS`` on the core package; the S/Fe packages add
+    their sulfur/iron states and minerals (and the opt-in organic-sulfur and micro-aeration states), each of which needs
+    its own fixed split or the separator is left with a free degree of freedom per component."""
+    extra: tuple = ()
+    if property_package in (PropertyPackageType.MODIFIED_ADM1_SFE, PropertyPackageType.MODIFIED_ADM1_SFE_ORGANIC_S, PropertyPackageType.MODIFIED_ADM1_SFE_MICROAERATION):
+        extra = MODIFIED_ADM1_SFE_COMPONENTS + MODIFIED_ADM1_IRON_MINERAL_COMPONENTS
+        if property_package != PropertyPackageType.MODIFIED_ADM1_SFE:
+            extra += MODIFIED_ADM1_ORGANIC_S_COMPONENTS
+        if property_package == PropertyPackageType.MODIFIED_ADM1_SFE_MICROAERATION:
+            extra += MODIFIED_ADM1_MICROAERATION_COMPONENTS
+    return ('H2O', *MODIFIED_ADM1_COMPONENTS, *extra, 'S_cat', 'S_an')
+
 def _feed_conc_for_property_package(config: ADM1DigestionConfig) -> Dict[str, float]:
     """Return the feed concentration dict for the configured ADM1 package."""
     feed = dict(config.feed_conc_kg_m3)
@@ -559,7 +650,7 @@ class Adm1PresetProvider(DefaultProvider):
             return []
         soluble, particulate = self.config.solids_clarified_fractions()
         fixes: List[Dict[str, Any]] = []
-        for component in MODIFIED_ADM1_FULL_COMPONENTS:
+        for component in separator_components(self.config.property_package):
             value = particulate if _adm1_is_particulate(component) else soluble
             fixes.append({'unit_id': separator_id, 'var_name': f'split_fraction[0,{clarified},{component}]', 'value': value})
         return fixes
@@ -859,7 +950,7 @@ ORGANIC_S_KERNEL_REACTION_PACKAGE = 'MADM1_SFE_ORGANIC_S_KERNEL'
 MICROAERATION_KERNEL_REACTION_PACKAGE = 'MADM1_SFE_MICROAERATION_KERNEL'
 
 class KernelCSTRTemplate(UASBTemplate):
-    'Completely mixed mADM1 digester (SRT = HRT) on the SHARED biokinetic kernel WITH SULFUR AND IRON.'
+    """Completely mixed mADM1 digester (SRT = HRT) on the SHARED biokinetic kernel WITH SULFUR AND IRON."""
     carries_organic_sulfur = True
     carries_oxidant_inlet = True
 
@@ -922,7 +1013,8 @@ class KernelCSTRTemplate(UASBTemplate):
         return session_spec
 
 def sulfur_iron_requested(config: ADM1DigestionConfig) -> bool:
-    "Whether the adm1_cstr digester is built with its sulfur/iron subsystem: the config's explicit ``sulfur_iron``,\n    else whether the feed carries any S/Fe state above the 1e-9 floor."
+    """Whether the adm1_cstr digester is built with its sulfur/iron subsystem: the config's explicit ``sulfur_iron``,
+    else whether the feed carries any S/Fe state above the 1e-9 floor."""
     if config.sulfur_iron is not None:
         return bool(config.sulfur_iron)
     feed = config.feed_conc_kg_m3 or {}
@@ -1100,6 +1192,95 @@ class AnaerobicContactTemplate(_ADM1BaseTemplate):
     def get_connections(self) -> List[Dict[str, Any]]:
         u = self.units
         return [{'src_unit': u.feed, 'src_port': 'outlet', 'dest_unit': u.mixer, 'dest_port': 'feed_water'}, {'src_unit': u.mixer, 'src_port': 'outlet', 'dest_unit': u.digester, 'dest_port': 'inlet'}, {'src_unit': u.digester, 'src_port': 'liquid_outlet', 'dest_unit': u.thickener, 'dest_port': 'inlet'}, {'src_unit': u.thickener, 'src_port': 'overflow', 'dest_unit': u.effluent, 'dest_port': 'inlet'}, {'src_unit': u.thickener, 'src_port': 'underflow', 'dest_unit': u.sludge, 'dest_port': 'inlet'}, {'src_unit': u.sludge, 'src_port': 'waste', 'dest_unit': u.waste, 'dest_port': 'inlet'}, {'src_unit': u.sludge, 'src_port': 'recycle', 'dest_unit': u.mixer, 'dest_port': 'recycle', 'tear_stream': True, 'tear_rationale': 'Anaerobic-contact sludge-return (RAS) recycle loop'}, {'src_unit': u.digester, 'src_port': 'vapor_outlet', 'dest_unit': u.biogas, 'dest_port': 'inlet'}]
+
+@dataclass
+class RetainedCSTRTemplateUnits:
+    """Unit ids for adm1_cstr_retained. The reduced (R = 0, W = 0) build uses feed, digester, effluent and biogas only,
+    the adm1_cstr ids."""
+    feed: str = 'Feed'
+    mixer: str = 'RecycleMixer'
+    digester: str = 'Digester'
+    settler: str = 'OutletSettler'
+    sludge: str = 'SludgeSplitter'
+    effluent: str = 'LiquidEffluent'
+    waste: str = 'ExcessSludge'
+    biogas: str = 'Biogas'
+
+class RetainedKernelCSTRTemplate(KernelCSTRTemplate):
+    """adm1_cstr_retained: the low-rate (ADI BVF-style) digester on the SHARED mADM1 kernel with its solids retention.
+
+    The digester is ``KernelCSTRTemplate``'s (the shared kernel, built with sulfur and iron when the feed carries them,
+    the opt-in organic-sulfur extension as there); the topology is ``AnaerobicContactTemplate``'s: feed -> recycle Mixer
+    -> AD (methanogenic) -> outlet settler (componentFlow: overflow = effluent, underflow = retained sludge) -> sludge
+    splitter (waste = excess sludge, recycle = the sludge return to the Mixer, the tear). The BVF's internal outlet
+    settling zone and gas-liquid-solids separation are idealised as that settler; its volume is not a second tank.
+
+    The retention is RATED (``RETAINED_SRT_RULE``): stage (b) states the recycle ratio, the particulate passage and the
+    excess-sludge flow (``RetainedCSTRDigestionConfig``); the provider fixes the settler's splits and the waste split from
+    them and emits NO finite-SRT closure, so the SRT is reported, never set. With no recycle and no waste (p = 1) the
+    template reduces to adm1_cstr exactly (no settler, splitter or recycle is built). Digester micro-aeration is not
+    admitted on the retained digester (the oxidant inlet is adm1_cstr's).
+    """
+    config_class = RetainedCSTRDigestionConfig
+    carries_oxidant_inlet = False
+
+    def __init__(self, config: Optional[RetainedCSTRDigestionConfig]=None, units: Optional[Any]=None):
+        config = config or self.config_class()
+        if not isinstance(config, RetainedCSTRDigestionConfig):
+            raise TypeError('adm1_cstr_retained takes a RetainedCSTRDigestionConfig')
+        if oxidant_inlet_stated(config):
+            raise ValueError("RetainedKernelCSTRTemplate takes no oxidant inlet: oxidant_inlet / headspace_wetted_area_m2 (digester micro-aeration) are the adm1_cstr S/Fe digester's (KernelCSTRTemplate) only")
+        self.retention = config.retention_hydraulics()
+        self.reduced = bool(self.retention['reduced_to_adm1_cstr'])
+        super().__init__(config, units)
+        self.profile = self._retained_profile(self.reduced)
+        self._provider = Adm1PresetProvider(self.profile, self.config)
+
+    @classmethod
+    def default_units(cls) -> RetainedCSTRTemplateUnits:
+        return RetainedCSTRTemplateUnits()
+
+    @classmethod
+    def _retained_profile(cls, reduced: bool) -> Adm1FamilyProfile:
+        if reduced:
+            return Adm1FamilyProfile(include_gas_phase=True, include_recuperation=False, family='cstr_retained')
+        return Adm1FamilyProfile(include_gas_phase=True, include_recuperation=True, include_solids_separation=True, family='cstr_retained', recycle_recycle_outlet='recycle', recycle_waste_outlet='waste', solids_clarified_outlet='overflow')
+
+    @classmethod
+    def family_profile(cls) -> Adm1FamilyProfile:
+        return cls._retained_profile(False)
+
+    def get_units(self) -> List[Dict[str, Any]]:
+        if self.reduced:
+            return super().get_units()
+        u = self.units
+        return [{'unit_id': u.feed, 'unit_type': 'Feed', 'config': {}, 'role': UnitRole.FEED.value}, self._recycle_mixer_spec(u.mixer), self._ad_unit_spec(u.digester, UnitRole.ANAEROBIC_METHANOGENIC.value, 0), self._separator_spec(u.settler, UnitRole.ANAEROBIC_THICKENER.value, ['overflow', 'underflow'], 'componentFlow'), self._separator_spec(u.sludge, UnitRole.ANAEROBIC_RECUPERATION.value, ['waste', 'recycle'], 'totalFlow'), {'unit_id': u.effluent, 'unit_type': 'Product', 'config': {}, 'role': UnitRole.PRODUCT_EFFLUENT.value}, {'unit_id': u.waste, 'unit_type': 'Product', 'config': {}, 'role': UnitRole.PRODUCT_WASTE.value}, self._biogas_unit_spec(u.biogas)]
+
+    def get_connections(self) -> List[Dict[str, Any]]:
+        if self.reduced:
+            return super().get_connections()
+        u = self.units
+        return [{'src_unit': u.feed, 'src_port': 'outlet', 'dest_unit': u.mixer, 'dest_port': 'feed_water'}, {'src_unit': u.mixer, 'src_port': 'outlet', 'dest_unit': u.digester, 'dest_port': 'inlet'}, {'src_unit': u.digester, 'src_port': 'liquid_outlet', 'dest_unit': u.settler, 'dest_port': 'inlet'}, {'src_unit': u.settler, 'src_port': 'overflow', 'dest_unit': u.effluent, 'dest_port': 'inlet'}, {'src_unit': u.settler, 'src_port': 'underflow', 'dest_unit': u.sludge, 'dest_port': 'inlet'}, {'src_unit': u.sludge, 'src_port': 'waste', 'dest_unit': u.waste, 'dest_port': 'inlet'}, {'src_unit': u.sludge, 'src_port': 'recycle', 'dest_unit': u.mixer, 'dest_port': 'recycle', 'tear_stream': True, 'tear_rationale': 'low-rate (BVF) digester sludge-return recycle loop'}, {'src_unit': u.digester, 'src_port': 'vapor_outlet', 'dest_unit': u.biogas, 'dest_port': 'inlet'}]
+
+    def to_session_spec(self) -> Dict[str, Any]:
+        session_spec = super().to_session_spec()
+        session_spec['design_parameters'] = {**session_spec.get('design_parameters', {}), 'adm1_family': 'cstr_retained', 'retention': dict(self.retention), 'retention_units': {'settler': None if self.reduced else self.units.settler, 'sludge_splitter': None if self.reduced else self.units.sludge, 'effluent': self.units.effluent, 'waste': None if self.reduced else self.units.waste}}
+        return session_spec
+
+def retained_srt_report(*, volume_liquid_m3: float, reactor_kg_m3: Dict[str, float], effluent_flow_m3_d: float, effluent_kg_m3: Dict[str, float], waste_flow_m3_d: float, waste_kg_m3: Dict[str, float]) -> Dict[str, Any]:
+    """The REPORTED solids retention of a solved adm1_cstr_retained digester (``RETAINED_SRT_RULE``), on the mADM1
+    particulate states (``ADM1_RETAINED_SOLIDS_COMPONENTS``, kg COD/m3 and the X_PP/X_PHA pools as the state carries
+    them): the reactor inventory over the particulate leaving in the effluent and the excess sludge (``srt_d``), and
+    over the excess sludge alone (``srt_wasting_d``, the inventory-over-wasting reading of
+    ``calculation_anaerobic_retention``; None where nothing is wasted)."""
+
+    def total(conc: Dict[str, float]) -> float:
+        return sum((float(conc.get(k, 0.0) or 0.0) for k in ADM1_RETAINED_SOLIDS_COMPONENTS))
+    inventory = float(volume_liquid_m3) * total(reactor_kg_m3)
+    out_effluent = float(effluent_flow_m3_d) * total(effluent_kg_m3)
+    out_waste = float(waste_flow_m3_d) * total(waste_kg_m3)
+    leaving = out_effluent + out_waste
+    return {'rule': RETAINED_SRT_RULE, 'basis': 'mADM1 particulate states (X_*)', 'inventory_kg': inventory, 'effluent_particulate_kg_d': out_effluent, 'waste_particulate_kg_d': out_waste, 'srt_d': inventory / leaving if leaving > 0 else None, 'srt_wasting_d': inventory / out_waste if out_waste > 0 else None, 'hrt_d': float(volume_liquid_m3) / (float(effluent_flow_m3_d) + float(waste_flow_m3_d)) if float(effluent_flow_m3_d) + float(waste_flow_m3_d) > 0 else None}
 
 @dataclass
 class TwoStageTemplateUnits:

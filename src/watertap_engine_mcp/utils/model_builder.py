@@ -11,9 +11,10 @@ import importlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 from watertap_engine_mcp.core.session import FlowsheetSession, UnitInstance, Connection
-from watertap_engine_mcp.core.unit_registry import UNITS, AutoFixSpec, UnitProfile, UnitSpec, compile_engineering_inputs, unit_supports_costing_package, normalize_profile_package_config, resolve_unit_support
-from watertap_engine_mcp.core.property_registry import PROPERTY_PACKAGES, REACTION_PACKAGE_VARIANTS, PropertyPackageType, build_property_package, is_asm2d_property_package_type
+from watertap_engine_mcp.core.unit_registry import UNITS, AutoFixSpec, UnitProfile, UnitSpec, compile_engineering_inputs, effective_engineering_inputs, resolve_engineering_input, unit_supports_costing_package, normalize_profile_package_config, resolve_unit_support
+from watertap_engine_mcp.core.property_registry import PROPERTY_PACKAGES, REACTION_PACKAGE_VARIANTS, PropertyPackageType, build_property_package, default_ad_vapor_package, is_asm2d_property_package_type
 from watertap_engine_mcp.core.translator_registry import TRANSLATORS, TranslatorSpec, get_translator
+from watertap_engine_mcp.core.fix_units import FixUnitConversionRefused, to_native
 
 class ModelBuildError(Exception):
     """Error during model building."""
@@ -57,15 +58,19 @@ _TARGET_CANONICAL: Dict[str, str] = {'srt': 'srt', 'temperature_target': 'adm1_t
 class ModelBuilder:
     """Builds a Pyomo model from session state."""
 
-    def __init__(self, session: FlowsheetSession, *, include_costing: bool=True):
+    def __init__(self, session: FlowsheetSession, *, include_costing: bool=True, preview_kinetics_temperature_k: Optional[float]=None):
         """Initialize with session.
 
         Args:
             session: FlowsheetSession containing flowsheet definition
             include_costing: Whether to attach costing blocks during build
+            preview_kinetics_temperature_k: discovery only (``actions.preview_unit_build``, GitHub #33): the temperature
+                a ModifiedASM2d kinetic set is taken at when no feed of the session fixes one. Never set on a rating
+                or solve route, which keeps refusing an unstated feed temperature (PREVIEW_KINETICS_TEMPERATURE_RULE).
         """
         self._session = session
         self._include_costing = include_costing
+        self._preview_kinetics_temperature_k = preview_kinetics_temperature_k
         self._model = None
         self._flowsheet = None
         self._units = {}
@@ -199,8 +204,14 @@ class ModelBuilder:
                 compiled = compile_engineering_inputs(spec, self._session.config.default_property_package, unit_inst.config, unit_inst.engineering_inputs)
             except ValueError as exc:
                 raise ModelBuildError(f'Invalid engineering inputs for {unit_id} ({unit_inst.unit_type}): {exc}') from exc
+            engineering_specs = effective_engineering_inputs(spec, self._session.config.default_property_package, unit_inst.config)
+            declared_by_target: Dict[str, Optional[str]] = {}
+            for key in unit_inst.engineering_inputs:
+                input_spec, _, compiled_target = resolve_engineering_input(engineering_specs, key)
+                if input_spec is not None:
+                    declared_by_target[compiled_target or input_spec.target_variable] = input_spec.units
             for variable_name, value in compiled.items():
-                self._fix_variable(unit_block, variable_name, value)
+                self._fix_variable(unit_block, variable_name, value, declared_units=declared_by_target.get(variable_name), where=f'{unit_id} ({unit_inst.unit_type}) engineering input {variable_name}')
 
     def _apply_profile_property_scaling_defaults(self) -> None:
         """Apply profile-declared property-package scaling defaults."""
@@ -455,7 +466,7 @@ class ModelBuilder:
             raise ModelBuildError(f'Cannot create reaction package {pkg_type}: {e}')
 
     def _apply_global_parameter_fixes(self) -> None:
-        'Public engineering calculation interface.'
+        """Public engineering calculation interface."""
         from watertap_engine_mcp.core.modified_asm2d_kinetics import fix_parameters
         metadata = self._session.config.runtime_metadata or {}
         property_fixes = metadata.get('property_parameter_fixes')
@@ -463,7 +474,7 @@ class ModelBuilder:
             fix_parameters(self._unique_parameter_blocks(self._property_packages), property_fixes, where="the session's property packages", label='property')
 
     def _apply_reaction_parameter_fixes(self) -> None:
-        'Fix the declared reaction parameters, refusing a name no package can take; then the house ModifiedASM2d set.'
+        """Fix the declared reaction parameters, refusing a name no package can take; then the house ModifiedASM2d set."""
         from watertap_engine_mcp.core.modified_asm2d_kinetics import MODIFIED_ASM2D_KINETICS_KEY, ROUTES_RULING_ID, fix_reaction_parameters, house_kinetics, house_parameter_names
         metadata = self._session.config.runtime_metadata
         metadata.pop(MODIFIED_ASM2D_KINETICS_KEY, None)
@@ -504,6 +515,9 @@ class ModelBuilder:
             if temperature.fixed and temperature.value is not None:
                 stated[unit_id] = float(pyo.value(temperature))
         if not stated:
+            if self._preview_kinetics_temperature_k is not None:
+                value = float(self._preview_kinetics_temperature_k)
+                return (value, f'preview context temperature {value - 273.15:g} C (preview_unit_build discovery only, never a rating)')
             return (None, 'no ModifiedASM2d feed of this session fixes a temperature')
         if len({round(value, 6) for value in stated.values()}) > 1:
             return (None, f'its ModifiedASM2d feeds fix different temperatures {stated} K')
@@ -518,7 +532,7 @@ class ModelBuilder:
         return self._reaction_config
 
     def _apply_reaction_config(self) -> None:
-        'Public engineering calculation interface.'
+        """Public engineering calculation interface."""
         from watertap_engine_mcp.core.modified_asm2d_reaction_config import BUILT_REACTION_CONFIG_KEY, REACTION_CONFIG_TARGET, SESSION_ROUTE_RULING_ID, ReactionConfigRefused, apply_reaction_config
         metadata = self._session.config.runtime_metadata
         metadata.pop(BUILT_REACTION_CONFIG_KEY, None)
@@ -738,7 +752,7 @@ class ModelBuilder:
         elif spec.unit_type == 'AD':
             liquid_ref = user_config.pop('liquid_property_package', None) or user_config.pop('property_package', None) or self._session.config.default_property_package
             config['liquid_property_package'] = self._resolve_property_package(liquid_ref)
-            config['vapor_property_package'] = self._resolve_property_package(user_config.pop('vapor_property_package', None) or PropertyPackageType.ADM1_VAPOR)
+            config['vapor_property_package'] = self._resolve_property_package(user_config.pop('vapor_property_package', None) or default_ad_vapor_package(liquid_ref))
             config['reaction_package'] = self._resolve_reaction_package(user_config.pop('reaction_package', None), liquid_ref)
         elif spec.unit_type in {'CSTR', 'CSTR_Injection', 'AerationTank'}:
             package_ref = user_config.pop('property_package', None) or self._session.config.default_property_package
@@ -3050,9 +3064,10 @@ class ModelBuilder:
                 continue
             spec = UNITS.get(unit_inst.unit_type)
             profile = self._unit_profiles.get(unit_id)
+            native = set(getattr(unit_inst, 'native_fixed_vars', None) or ())
             for var_path, var_value in unit_inst.fixed_vars.items():
-                declared_units = self._declared_fix_units(spec, profile, var_path)
-                self._fix_variable(unit_block, var_path, var_value, declared_units=declared_units)
+                declared_units = None if var_path in native else self._declared_fix_units(spec, profile, var_path)
+                self._fix_variable(unit_block, var_path, var_value, declared_units=declared_units, where=f'{unit_id} ({unit_inst.unit_type}) fixed variable {var_path}')
 
     def _session_uses_adm1_package(self) -> bool:
         """Return True for ADM1/mADM1 model sessions."""
@@ -3634,7 +3649,7 @@ class ModelBuilder:
             pass
         return idx
 
-    def _fix_variable(self, unit: Any, var_path: str, value: float, *, declared_units: Optional[str]=None):
+    def _fix_variable(self, unit: Any, var_path: str, value: float, *, declared_units: Optional[str]=None, where: Optional[str]=None):
         """Fix a variable on a unit block.
 
         Supports:
@@ -3648,8 +3663,30 @@ class ModelBuilder:
             unit: Unit block
             var_path: Variable path (e.g., "control_volume.properties_out[0].pressure")
             value: Value to fix
+            declared_units: the registry literal the stored value is declared in; converted from its storage unit
+                to the variable's native unit (core.fix_units.FIX_UNIT_BOUNDARY_RULE). A conversion that cannot be
+                made raises FixUnitConversionRefused; it is never swallowed into a raw-value fix.
         """
+        if var_path in {'TSS_rem', 'p_thick', 'p_dewat'}:
+            from math import isfinite
+            from pyomo.environ import Param
+            from watertap.unit_models.dewatering import DewateringData
+            from watertap.unit_models.thickener import ThickenerData
+            allowed = {'TSS_rem': (ThickenerData, DewateringData), 'p_thick': ThickenerData, 'p_dewat': DewateringData}
+            if not isinstance(unit, allowed[var_path]):
+                raise ValueError(f'Unexpected unit for {var_path}')
+            target = getattr(unit, var_path)
+            if target.ctype is not Param or target.is_indexed() or (not target.mutable):
+                raise ValueError(f'Expected a mutable scalar parameter for {var_path}')
+            if isinstance(value, bool) or not isfinite(value) or (not 0 < value <= 1):
+                raise ValueError(f'{var_path} must be a fraction in (0, 1]')
+            target.set_value(value)
+            return
         import sys
+        label = where or var_path
+
+        def _native(target: Any) -> Any:
+            return to_native(value, declared_units, target, where=label, var_path=var_path)
         try:
             var, index = self._resolve_variable_path(unit, var_path)
             if var is None:
@@ -3659,52 +3696,27 @@ class ModelBuilder:
                 for var_item, idx in var:
                     try:
                         target = var_item[idx] if idx is not None else var_item
-                        fixed_value = self._convert_fixed_value_to_target_units(value, declared_units, target)
+                        fixed_value = _native(target)
                         if idx is not None:
                             var_item[idx].fix(fixed_value)
                         elif hasattr(var_item, 'fix'):
                             var_item.fix(fixed_value)
+                    except FixUnitConversionRefused:
+                        raise
                     except Exception as e:
                         print(f'Warning: Cannot fix {var_path} at index {idx}: {e}', file=sys.stderr)
                 return
             if index is not None:
-                fixed_value = self._convert_fixed_value_to_target_units(value, declared_units, var[index])
-                var[index].fix(fixed_value)
+                var[index].fix(_native(var[index]))
             elif hasattr(var, 'fix'):
-                fixed_value = self._convert_fixed_value_to_target_units(value, declared_units, var)
-                var.fix(fixed_value)
+                var.fix(_native(var))
             elif hasattr(var, '__iter__') and hasattr(var, 'values'):
                 for v in var.values():
-                    fixed_value = self._convert_fixed_value_to_target_units(value, declared_units, v)
-                    v.fix(fixed_value)
+                    v.fix(_native(v))
+        except FixUnitConversionRefused:
+            raise
         except Exception as e:
             print(f'Warning: Cannot fix variable {var_path}: {e}', file=sys.stderr)
-
-    def _convert_fixed_value_to_target_units(self, raw_value: Any, declared_units: Optional[str], target: Any) -> Any:
-        """Convert registry-declared engineering units to the target variable units."""
-        if declared_units in (None, '', '-'):
-            return raw_value
-        try:
-            numeric_value = float(raw_value)
-        except (TypeError, ValueError):
-            return raw_value
-        try:
-            from pyomo.environ import units as pyunits
-            source_units = self._lookup_engineering_units(declared_units)
-            if source_units is None:
-                return raw_value
-            target_units = pyunits.get_units(target)
-            if target_units is None:
-                return raw_value
-            return pyunits.convert_value(numeric_value, from_units=source_units, to_units=target_units)
-        except Exception:
-            return raw_value
-
-    def _lookup_engineering_units(self, unit_name: str) -> Any:
-        """Resolve the public engineering-unit literal used in registry metadata."""
-        from pyomo.environ import units as pyunits
-        unit_lookup = {'K': pyunits.K, 'Pa': pyunits.Pa, 'V': pyunits.V, 'W/m/K': pyunits.W / pyunits.m / pyunits.K, 'W/m^2/K': pyunits.W / pyunits.m ** 2 / pyunits.K, 'cm^2/J': pyunits.cm ** 2 / pyunits.J, 'eq/L': pyunits.eq / pyunits.L, 'gpm/ft^2': pyunits.gallon / pyunits.minute / pyunits.ft ** 2, 'kWh/m^3': pyunits.kWh / pyunits.m ** 3, 'kg/m^3': pyunits.kg / pyunits.m ** 3, 'kg/s': pyunits.kg / pyunits.s, 'm': pyunits.m, 'm/s': pyunits.m / pyunits.s, 'm/s/Pa': pyunits.m / pyunits.s / pyunits.Pa, 'mW/cm^2': pyunits.mW / pyunits.cm ** 2, 'm^2': pyunits.m ** 2, 'm^2/s': pyunits.m ** 2 / pyunits.s, 'm^3': pyunits.m ** 3, 'mol/m^3': pyunits.mol / pyunits.m ** 3, 'mol/s': pyunits.mol / pyunits.s, 'ohm*m^2': pyunits.ohm * pyunits.m ** 2, 's': pyunits.s}
-        return unit_lookup.get(unit_name)
 
     def _apply_scaling_factors(self):
         """Apply scaling factors from session to model."""
@@ -3716,6 +3728,12 @@ class ModelBuilder:
             unit_block = self._units.get(unit_id)
             if unit_block is None:
                 continue
+            if unit_inst.unit_type == 'CoagulationFlocculation':
+                cv = unit_block.control_volume
+                for states in (cv.properties_in, cv.properties_out):
+                    for state in states.values():
+                        for prop, factor in ((state.dens_mass_phase, 0.001), (state.mass_frac_phase_comp, 1.0), (state.visc_d_phase, 1000.0)):
+                            iscale.set_scaling_factor(prop, factor, overwrite=False)
             for var_path, factor in unit_inst.scaling_factors.items():
                 self._set_scaling(unit_block, var_path, factor, iscale)
 

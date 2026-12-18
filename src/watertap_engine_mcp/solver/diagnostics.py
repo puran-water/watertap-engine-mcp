@@ -6,7 +6,7 @@ Wraps IDAES DiagnosticsToolbox and provides failure pattern matching.
 from dataclasses import dataclass, field
 from enum import Enum
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 class DiagnosticType(Enum):
     """Type of diagnostic check."""
@@ -370,14 +370,66 @@ def _max_residual_summary(residuals: List[ConstraintResidual]):
     from puran_mcp_support.engineering.models.solver_infeasibility_report import ConstraintResidualSummary
     residual = residuals[0]
     return ConstraintResidualSummary(constraint_name=residual.constraint_name, residual=residual.residual, body_value=residual.body_value, bound=residual.bound, is_equality=residual.is_equality)
+INFEASIBILITY_FAMILY_RULE = "A solver infeasibility report states a cause and a remediation of the model's own family, or none: the activated-sludge reading (aerobic volume, SRT, MLSS, KLa, recycles) is given only to a model whose property packages are biological; an MVC evaporator or pressure-membrane reading is given only on evidence that sits on a unit of that kind (the largest residual, a variable at its bound); a failure that singles out no such unit, a crystallizer's, and a family with no registered reading get the residuals and the bounds and are told so, never another family's (M14 cross-check, 2026-12-04: an MVC evaporator was typed unknown and told to increase aerobic_volume_m3)"
+BIOLOGICAL_FAMILIES = frozenset({'ADM1', 'ModifiedASM2D', 'ASM2D', 'ASM1', 'ASM3'})
+THERMAL_FAMILIES = frozenset({'evaporator', 'crystallizer'})
+MEMBRANE_FAMILIES = frozenset({'ro', 'nf'})
+_UNIT_FAMILY_MARKERS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (('crystallizer', ('crystallizer',)), ('evaporator', ('watertap.unit_models.mvc.',)), ('ro', ('reverse_osmosis', 'osmotically_assisted')), ('nf', ('nanofiltration',)))
 
-def _model_family(model: Any) -> str:
-    model_text = ' '.join((type(obj).__name__ for obj in [model, getattr(model, 'fs', None)] if obj is not None))
-    for attr in dir(getattr(model, 'fs', model)):
+def _flowsheet_units(model: Any) -> List[Any]:
+    flowsheet = getattr(model, 'fs', model)
+    units = []
+    for attr in dir(flowsheet):
         if attr.startswith('_'):
             continue
         try:
-            unit = getattr(getattr(model, 'fs', model), attr)
+            units.append(getattr(flowsheet, attr))
+        except Exception:
+            continue
+    return units
+
+def _unit_family(unit: Any) -> Optional[str]:
+    modules = ' '.join((module.lower() for module in (getattr(klass, '__module__', None) for klass in type(unit).__mro__) if isinstance(module, str)))
+    for family, markers in _UNIT_FAMILY_MARKERS:
+        if any((marker in modules for marker in markers)):
+            return family
+    return None
+
+def _name_parts(name: str) -> List[str]:
+    """A component's name split at the dots outside its index brackets (an index such as ``[0.0,Liq]`` holds dots)."""
+    parts, current, depth = ([], [], 0)
+    for char in str(name):
+        depth += char == '['
+        depth -= char == ']' and depth > 0
+        if char == '.' and depth == 0:
+            parts.append(''.join(current))
+            current = []
+        else:
+            current.append(char)
+    parts.append(''.join(current))
+    return parts
+
+def _family_of_name(model: Any) -> Callable[[str], Optional[str]]:
+    """Which unit family a variable's or constraint's name sits on: its first block under the flowsheet.
+
+    A name on an arc, on the flowsheet itself or on a block that is no recognised unit model reads None.
+    """
+    flowsheet = getattr(model, 'fs', None)
+
+    def family_of(name: str) -> Optional[str]:
+        parts = _name_parts(name)
+        if flowsheet is None or len(parts) < 3 or parts[0] != 'fs':
+            return None
+        unit = getattr(flowsheet, parts[1].split('[', 1)[0], None)
+        return None if unit is None else _unit_family(unit)
+    return family_of
+
+def _model_family(model: Any) -> str:
+    """The model's family: biological by its property packages, else thermal or membrane by its unit models."""
+    units = _flowsheet_units(model)
+    model_text = ' '.join((type(obj).__name__ for obj in [model, getattr(model, 'fs', None)] if obj is not None))
+    for unit in units:
+        try:
             package = getattr(getattr(unit, 'config', None), 'property_package', None)
         except Exception:
             continue
@@ -389,9 +441,78 @@ def _model_family(model: Any) -> str:
         return 'ModifiedASM2D'
     if 'ASM2d' in model_text or 'ASM2D' in model_text:
         return 'ASM2D'
+    if 'ASM1' in model_text:
+        return 'ASM1'
+    if 'ASM3' in model_text:
+        return 'ASM3'
+    found = {family for family in (_unit_family(unit) for unit in units) if family}
+    for family, _markers in _UNIT_FAMILY_MARKERS:
+        if family in found:
+            return family
     return 'unknown'
 
-def _cause_and_remediation(variables_at_bounds: List[Any], residuals: List[ConstraintResidual]) -> Tuple[str, List[str]]:
+def _evidence_only(what: str) -> Tuple[str, List[str]]:
+    """No reading: the residuals and the bounds are handed over as they are (INFEASIBILITY_FAMILY_RULE)."""
+    return (f'{what}: the largest residual and the variables at their bounds are the evidence.', ['Read max_constraint_residual and variables_at_bounds; no family-specific remediation is given.'])
+
+def _implicated(variables_at_bounds: List[Any], residuals: List[ConstraintResidual], family_of: Optional[Callable[[str], Optional[str]]]) -> Tuple[set, Callable[[str], Optional[str]]]:
+    """The unit families the evidence sits on: the largest residual's unit and every unit with a variable at a bound."""
+    of = family_of or (lambda _name: None)
+    names = [v.variable_name for v in variables_at_bounds] + [r.constraint_name for r in residuals[:1]]
+    return ({family for family in (of(name) for name in names) if family}, of)
+
+def _thermal_cause_and_remediation(variables_at_bounds: List[Any], residuals: List[ConstraintResidual], family: str='evaporator', family_of: Optional[Callable[[str], Optional[str]]]=None) -> Tuple[str, List[str]]:
+    """An evaporator / crystallizer train's reading, tied to the unit the evidence sits on."""
+    implicated, of = _implicated(variables_at_bounds, residuals, family_of)
+    if implicated != {'evaporator'}:
+        on = ' and '.join(sorted(implicated)) if implicated else 'no one'
+        return _evidence_only(f'The residuals and bounds of this {family} train sit on {on} unit, and no cause is registered for that')
+    on_mvc = [v.variable_name.lower() for v in variables_at_bounds if of(v.variable_name) == 'evaporator']
+    residual_text = ' '.join((r.constraint_name for r in residuals[:10] if of(r.constraint_name) == 'evaporator')).lower()
+    approach_at_bound = any((_name_parts(name)[-1].startswith(('delta_temperature_in', 'delta_temperature_out', 'lmtd')) for name in on_mvc))
+    if approach_at_bound or 'eq_condenser_pressure_sat' in residual_text:
+        return ("The energy balance leaves the condensate outside the total condenser's window: it must leave as liquid at or below saturation at the condensing pressure and above the brine temperature (a positive outlet approach on the evaporator's tubes).", ['For a design at a target brine mass fraction use design_flowsheet: it states the feasible feed_preheat_approach_K range before solving (diagnostics.mvc_first_law).', "A feed too warm for the compressor's work leaves surplus heat (condensate above saturation): widen the approach to the brine temperature or lower the pressure ratio.", 'A feed too cold leaves no outlet approach (condensate at the brine temperature): narrow the approach, or raise the pressure ratio.'])
+    state_at_bound = any((any((key in name for key in ('mass_frac_phase_comp', 'pressure_sat', '.temperature', 'enth_mass'))) for name in on_mvc))
+    if state_at_bound:
+        return ("A liquor or vapour state variable of the MVC evaporator sits on its bound: the operating point is at the edge of the property package's range.", ["Check the brine end point and temperature against the property package's stated range (SEAWATER: enthalpy and boiling-point elevation to 0.12 kg/kg, 10 to 120 C).", "Lower the target brine mass fraction or the stated area's evaporation."])
+    return ("The MVC evaporator's material and energy balances do not close at the stated brine temperature, pressure ratio, feed temperature and area or end point.", ['Read max_constraint_residual and variables_at_bounds: they name the unit whose balance is open.', "Check the stated area against the duty (a rating), or the feed temperature against the compressor's work (a design: design_flowsheet states the feasible window before solving)."])
+
+def _is_water_flux(name: str) -> bool:
+    """A membrane's solvent flux: RO's ``flux_mass_phase_comp[..., Liq, H2O]``, NF's ``flux_mol_phase_comp``."""
+    leaf = _name_parts(name)[-1].lower()
+    return leaf.startswith(('flux_mass_phase_comp[', 'flux_mol_phase_comp[')) and 'h2o' in leaf
+
+def _membrane_cause_and_remediation(variables_at_bounds: List[Any], residuals: List[ConstraintResidual], family: str='ro', family_of: Optional[Callable[[str], Optional[str]]]=None) -> Tuple[str, List[str]]:
+    """A pressure-membrane train's reading, tied to the membrane unit the evidence sits on."""
+    implicated, of = _implicated(variables_at_bounds, residuals, family_of)
+    if not implicated or not implicated <= MEMBRANE_FAMILIES:
+        on = ' and '.join(sorted(implicated)) if implicated else 'no one'
+        return _evidence_only(f'The residuals and bounds of this {family} train sit on {on} unit, and no cause is registered for that')
+    on_membrane = [v for v in variables_at_bounds if of(v.variable_name) in MEMBRANE_FAMILIES]
+    lower = [v.variable_name for v in on_membrane if v.bound_type in {'lower', 'below_lower'}]
+    upper = [v.variable_name.lower() for v in on_membrane if v.bound_type in {'upper', 'above_upper'}]
+    residual_on_membrane = bool(residuals) and of(residuals[0].constraint_name) in MEMBRANE_FAMILIES
+    if residual_on_membrane and any((_is_water_flux(name) for name in lower)):
+        return ('A water flux sits at its lower bound on the membrane unit that carries the largest residual: this is what an exhausted net driving pressure looks like, before the requested recovery is reached.', ["Check the brine osmotic pressure at the requested recovery against the stage's applied pressure; raise the feed pressure or lower the recovery when it is exceeded.", 'Add a stage or a booster where the last elements run without net driving pressure.'])
+    if any(('conc_mass_phase_comp' in name or 'mass_frac_phase_comp' in name or 'pressure_osm' in name for name in upper)):
+        return ("A concentrate state variable of the membrane unit sits at its upper bound: the requested recovery takes the brine to the edge of the property package's range.", ["Lower the recovery, or hand the brine above the package's range to an evaporation model."])
+    return ("The membrane unit's balances do not close at the stated recovery, pressure and area.", ['Read max_constraint_residual and variables_at_bounds: they name the stage whose balance is open.', 'Check the stated area and feed pressure against the recovery (a rating), or the recovery against the pressure limits (a design).'])
+
+def _cause_and_remediation(variables_at_bounds: List[Any], residuals: List[ConstraintResidual], family: str, family_of: Optional[Callable[[str], Optional[str]]]=None) -> Tuple[str, List[str]]:
+    """The most likely cause and its remediation, of the model's own family (INFEASIBILITY_FAMILY_RULE).
+
+    ``family_of`` reads a variable's or constraint's name to the unit family it sits on (``_family_of_name``); without
+    it no unit is implicated and a thermal or membrane train gets the evidence alone.
+    """
+    if family in THERMAL_FAMILIES:
+        return _thermal_cause_and_remediation(variables_at_bounds, residuals, family, family_of)
+    if family in MEMBRANE_FAMILIES:
+        return _membrane_cause_and_remediation(variables_at_bounds, residuals, family, family_of)
+    if family not in BIOLOGICAL_FAMILIES:
+        return _evidence_only(f"No cause is registered for model family '{family}'")
+    return _biological_cause_and_remediation(variables_at_bounds, residuals)
+
+def _biological_cause_and_remediation(variables_at_bounds: List[Any], residuals: List[ConstraintResidual]) -> Tuple[str, List[str]]:
     variable_text = ' '.join((v.variable_name for v in variables_at_bounds)).lower()
     residual_text = ' '.join((r.constraint_name for r in residuals[:10])).lower()
     combined = f'{variable_text} {residual_text}'
@@ -421,8 +542,9 @@ def build_solver_infeasibility_report(model: Any, result: Any=None):
     residuals = [residual for residual in residual_result.details if isinstance(residual, ConstraintResidual)]
     top_residuals = residuals[:50]
     variables_at_bounds = _variable_at_bound_payloads(at_bound_result)
-    cause, remediation = _cause_and_remediation(variables_at_bounds, top_residuals)
-    return SolverInfeasibilityReport(model_family=_model_family(model), solver_status=_solver_field(result, 'solver_status') or _solver_field(result, 'status'), termination_condition=_solver_field(result, 'termination_condition'), message=result.get('message') if isinstance(result, dict) and isinstance(result.get('message'), str) else None, species_mass_balance_imbalances=_mass_balance_imbalances(residuals), variables_at_bounds=variables_at_bounds, max_constraint_residual=_max_residual_summary(top_residuals), most_likely_cause=cause, suggested_remediation=remediation, diagnostic_basis={'constraint_residual_count': residual_result.issues_found, 'variable_at_bound_count': at_bound_result.issues_found, 'residual_summary': residual_result.summary, 'bound_summary': at_bound_result.summary})
+    family = _model_family(model)
+    cause, remediation = _cause_and_remediation(variables_at_bounds, top_residuals, family, _family_of_name(model))
+    return SolverInfeasibilityReport(model_family=family, solver_status=_solver_field(result, 'solver_status') or _solver_field(result, 'status'), termination_condition=_solver_field(result, 'termination_condition'), message=result.get('message') if isinstance(result, dict) and isinstance(result.get('message'), str) else None, species_mass_balance_imbalances=_mass_balance_imbalances(residuals), variables_at_bounds=variables_at_bounds, max_constraint_residual=_max_residual_summary(top_residuals), most_likely_cause=cause, suggested_remediation=remediation, diagnostic_basis={'constraint_residual_count': residual_result.issues_found, 'variable_at_bound_count': at_bound_result.issues_found, 'residual_summary': residual_result.summary, 'bound_summary': at_bound_result.summary})
 
 def run_diagnostics(model: Any) -> Dict[str, Any]:
     """Run comprehensive diagnostics on a model.

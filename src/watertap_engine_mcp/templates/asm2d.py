@@ -263,10 +263,11 @@ def _feed_conc_for_property_package(config: ASM2DBiologicalConfig) -> Dict[str, 
     adapted['S_K'] = max(adapted['S_K'], 0.015)
     adapted['S_Mg'] = max(adapted['S_Mg'], 0.015)
     return adapted
+SEPARATOR_SOLVENT_SPLIT_RULE = 'a componentFlow separator fixes the split of every component of its package, the solvent H2O included, at the soluble split (templates.asm2d.SEPARATOR_SOLVENT_SPLIT_RULE)'
 
 def _separator_component_ids(config: ASM2DBiologicalConfig) -> Tuple[str, ...]:
     if _uses_modified_asm2d(config):
-        return MODIFIED_ASM2D_COMPONENTS
+        return ('H2O', *MODIFIED_ASM2D_COMPONENTS)
     return tuple(ASM2D_COMPONENTS)
 
 def _particulate_component_ids(config: ASM2DBiologicalConfig) -> Tuple[str, ...]:
@@ -722,3 +723,22 @@ class ASM2DMBRMLEPOSTTemplate(_ASM2DBaseTemplate):
     ras_recycle_ratio_bounds = ASM2D_MBR_RAS_RECYCLE_RATIO_BOUNDS
     mlr_recycle_ratio_bounds = ASM2D_AEROBIC_MLR_RECYCLE_RATIO_BOUNDS
     mlss_bounds_mg_l = MBR_AEROBIC_BOUNDS.mlss_mg_l
+
+@dataclass
+class ASM2DUCTMBRConfig(ASM2DBiologicalConfig):
+    """asm2d_uct_mbr's configuration (actions.UCT_MBR_RULE): the ASM2d biological config plus the anaerobic zone, the
+    r-return (anoxic outlet -> anaerobic inlet, on the group's whole liquid inflow) and the optional de-oxygenation zone
+    on the s-return (zero or None: no zone). The s-return is ``ras_recycle_ratio``; there is no oxic -> anoxic MLR."""
+    anaerobic_volume_m3: float = 0.0
+    anaerobic_recycle_ratio: Optional[float] = None
+    deoxygenation_volume_m3: Optional[float] = None
+UCT_MBR_SESSION_REFUSAL = "asm2d_uct_mbr is built by solve_flowsheet's direct ModifiedASM2d fixed-volume rating only (actions.UCT_MBR_RULE); the generic session pipeline has no anaerobic role and no r-return, so no session template is emitted. Call solve_flowsheet(topology_template='asm2d_uct_mbr', ...) with model_variant modified_asm2d and a stated waste_flow_m3_d."
+
+class ASM2DUCTMBRTemplate:
+    """A2O + submerged MBR with UCT-type returns (actions.UCT_MBR_RULE): anaerobic -> anoxic -> aerobic stages ->
+    reacting membrane tank -> membrane split; the s-return to the anoxic zone through an optional de-oxygenation zone,
+    the r-return from the anoxic outlet to the anaerobic zone. Registered so dispatch and the capability tables carry it;
+    constructing a session template is refused by name (UCT_MBR_SESSION_REFUSAL)."""
+
+    def __init__(self, config: Optional[ASM2DUCTMBRConfig]=None):
+        raise NotImplementedError(UCT_MBR_SESSION_REFUSAL)
