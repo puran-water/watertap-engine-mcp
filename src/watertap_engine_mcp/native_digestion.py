@@ -520,6 +520,65 @@ def interface_element_demand(m, feed_kg_m3: Dict[str, float]) -> Dict[str, float
     p_adm1 = 31 * (x_ch * v(rd.P_ch) + x_li * v(rd.Pi['X_li']))
     p_asm2d = s_f * v(ra.i_PSF) + x_s * v(ra.i_PXS)
     return {'carbon_deficit_kg_m3': carbon_adm1 - carbon_asm2d, 'carbon_available_kg_m3': feed_kg_m3.get('S_IC', 0.0), 'phosphorus_deficit_kg_m3': p_adm1 - p_asm2d, 'phosphorus_available_kg_m3': feed_kg_m3.get('S_PO4', 0.0), 'carbon_consistent_i_CSF': 12 * ((s_su * v(rd.Ci['S_su']) + s_aa * v(rd.Ci['S_aa'])) / s_f) if s_f > 0 else None, 'carbon_consistent_i_CXS': 12 * (x_ch * v(rd.Ci['X_ch']) + x_pr * v(rd.Ci['X_pr']) + x_li * v(rd.Ci['X_li'])) / x_s if x_s > 0 else None}
+INLET_OXIDANT_SUBSTRATE_RULE = "[CODE] native_digestion.INLET_OXIDANT_SUBSTRATE_RULE: the feed's dissolved O2 and nitrate are removed by heterotrophic growth before the ASM2d->ADM1 interface maps the feed: on S_A as far as S_A covers them, in the interface's own order (O2, then nitrate) and by its own step 1 / step 2 (untouched: a feed whose S_A covers its oxidant reaches the translator exactly as before); the rest on S_F, the next readily biodegradable pool, by the same stoichiometry (substrate S_O2/(1 - Y_H) and 2.86 S_NO3/(1 - Y_H) kg COD/m3, X_H grown Y_H of it, the nitrate's N to S_N2), its carbon, nitrogen and phosphorus closed on the walk's contents (S_IC gains the substrate's carbon less the biomass's, S_NH4 and S_PO4 likewise); COD, C, N and P are conserved, the moved amounts recorded on the answer (inlet_oxidant_substrate); an oxidant demand the feed's S_A + S_F cannot cover, or a nutrient or carbon pool it would take negative, is refused by name, never zero-filled"
+OXIDANT_SUBSTRATE_PARAMETERS = ('Y_H', 'i_NOx_N2', 'i_CSF', 'i_CXB', 'i_NSF', 'i_NBM', 'i_PSF', 'i_PBM')
+
+def oxidant_substrate_parameters(fixes: Dict[str, float]) -> Dict[str, float]:
+    """`OXIDANT_SUBSTRATE_PARAMETERS` off the translator's own ModifiedASM2d reaction block with the walk's fixes."""
+    import pyomo.environ as pyo
+    m = _asm2d_blocks()
+    _apply_asm2d_fixes(m, fixes)
+    return {n: float(pyo.value(getattr(m.fs.ra, n))) for n in OXIDANT_SUBSTRATE_PARAMETERS}
+
+def inlet_oxidant_on_substrate(asm2d_kg_m3: Dict[str, float], parameters) -> tuple[Dict[str, float], Dict[str, Any] | None]:
+    """`INLET_OXIDANT_SUBSTRATE_RULE`: the feed with the oxidant its S_A cannot cover removed on S_F, and the record
+    (None, and the feed unchanged, where S_A covers it or the feed carries none). ``parameters`` is a dict of
+    `OXIDANT_SUBSTRATE_PARAMETERS` or a callable returning one, read only when the feed carries an oxidant."""
+    unreadable = sorted((k for k, v in asm2d_kg_m3.items() if isinstance(v, bool) or not isinstance(v, (int, float))))
+    if unreadable:
+        raise NativeDigestionRefusal(f"the digester feed's {unreadable} are not numbers ({INLET_OXIDANT_SUBSTRATE_RULE})")
+    feed = {k: float(v) for k, v in asm2d_kg_m3.items()}
+    for key in ('S_O2', 'S_NO3', 'S_A', 'S_F'):
+        value = feed.get(key, 0.0)
+        if not (math.isfinite(value) and value >= 0.0):
+            raise NativeDigestionRefusal(f'{key} {value!r} kg/m3 on the digester feed is negative or not finite ({INLET_OXIDANT_SUBSTRATE_RULE})')
+    o2, no3 = (feed.get('S_O2', 0.0), feed.get('S_NO3', 0.0))
+    if o2 == 0.0 and no3 == 0.0:
+        return (feed, None)
+    p = dict(parameters() if callable(parameters) else parameters)
+    missing = [n for n in OXIDANT_SUBSTRATE_PARAMETERS if not (isinstance(p.get(n), (int, float)) and math.isfinite(p[n]) and (p[n] >= 0.0))]
+    if missing or not 0.0 < p['Y_H'] < 1.0 or (not p['i_NOx_N2'] > 0.0):
+        raise NativeDigestionRefusal(f"the oxidant removal's parameters {missing or ['Y_H', 'i_NOx_N2']} are missing or out of range ({INLET_OXIDANT_SUBSTRATE_RULE})")
+    y = p['Y_H']
+    demand_o2 = o2 / (1.0 - y)
+    demand_no3 = p['i_NOx_N2'] * no3 / (1.0 - y)
+    s_a = feed.get('S_A', 0.0)
+    on_a_o2 = min(demand_o2, s_a)
+    on_a_no3 = min(demand_no3, s_a - on_a_o2)
+    rest_o2, rest_no3 = (demand_o2 - on_a_o2, demand_no3 - on_a_no3)
+    if rest_o2 <= 0.0 and rest_no3 <= 0.0:
+        return (feed, None)
+    substrate = rest_o2 + rest_no3
+    s_f = feed.get('S_F', 0.0)
+    if substrate > s_f:
+        raise NativeDigestionRefusal(f"the digester feed's dissolved O2 ({o2:.6g} kg/m3) and nitrate ({no3:.6g} kg N/m3) need {demand_o2 + demand_no3:.6g} kg COD/m3 of readily biodegradable substrate and its S_A ({s_a:.6g}) + S_F ({s_f:.6g}) cannot cover it ({INLET_OXIDANT_SUBSTRATE_RULE})")
+    grown = y * substrate
+    removed_o2 = rest_o2 * (1.0 - y)
+    removed_no3 = rest_no3 * (1.0 - y) / p['i_NOx_N2']
+    moves = {'S_F': -substrate, 'X_H': grown, 'S_O2': -removed_o2, 'S_NO3': -removed_no3, 'S_N2': removed_no3, 'S_NH4': substrate * p['i_NSF'] - grown * p['i_NBM'], 'S_PO4': substrate * p['i_PSF'] - grown * p['i_PBM'], 'S_IC': substrate * p['i_CSF'] - grown * p['i_CXB']}
+    out = dict(feed)
+    for key, delta in moves.items():
+        out[key] = out.get(key, 0.0) + delta
+    for key in ('S_O2', 'S_NO3'):
+        if out[key] < 0.0:
+            if out[key] < -1e-12 * max(1.0, feed.get(key, 0.0)):
+                raise NativeDigestionRefusal(f'{key} went {out[key]:.6g} kg/m3 below zero ({INLET_OXIDANT_SUBSTRATE_RULE})')
+            out[key] = 0.0
+    negative = {k: out[k] for k in ('S_NH4', 'S_PO4', 'S_IC') if out[k] < 0.0}
+    if negative:
+        raise NativeDigestionRefusal(f"the feed's oxidant removed on S_F takes {negative} kg/m3 below zero ({INLET_OXIDANT_SUBSTRATE_RULE})")
+    record = {'rule': INLET_OXIDANT_SUBSTRATE_RULE, 'on_S_A_kg_cod_m3': on_a_o2 + on_a_no3, 'on_S_F_kg_cod_m3': substrate, 'S_O2_removed_on_S_F_kg_m3': removed_o2, 'S_NO3_removed_on_S_F_kg_n_m3': removed_no3, 'moved_kg_m3': moves, 'parameters': p, 'feed_kg_m3': {k: feed.get(k, 0.0) for k in moves}, 'translator_feed_kg_m3': {k: out[k] for k in moves}}
+    return (out, record)
 SPLIT_GROUPS = {'soluble_nonprotein': (('S_su',), ('S_su', 'X_li')), 'particulate_nonprotein': (('X_ch', 'X_li'), ('X_ch', 'X_li'))}
 
 def apply_biochemical_split(t1: Dict[str, Any], split: Dict[str, Any], *, walk_fixes: Dict[str, float], t1_fixes: Dict[str, float], asm2d_kg_m3: Dict[str, float], adm1_fixes: Dict[str, Any] | None) -> Dict[str, Any]:
@@ -2265,6 +2324,7 @@ def solve_native_digestion(payload: Dict[str, Any]) -> Dict[str, Any]:
     def translated(asm2d_kg_m3, cations, anions, fixes, adm1_fixes, split, sulfur):
         """The native feed through the forward interface: the translator, the declared biochemical split, the walk's
         sulfur joined as the S/Fe states."""
+        asm2d_kg_m3, oxidant_record = inlet_oxidant_on_substrate(asm2d_kg_m3, lambda: oxidant_substrate_parameters(fixes))
         t1_fixes = fixes
         if split:
             if not str(split.get('source') or '').strip():
@@ -2279,6 +2339,8 @@ def solve_native_digestion(payload: Dict[str, Any]) -> Dict[str, Any]:
             t1 = apply_biochemical_split(t1, split, walk_fixes=fixes, t1_fixes=t1_fixes, asm2d_kg_m3=asm2d_kg_m3, adm1_fixes=adm1_fixes)
         if sulfur:
             t1 = {**t1, 'conc_kg_m3': {**t1['conc_kg_m3'], **sulfur}, 'walk_sulfur_kg_m3': dict(sulfur)}
+        if oxidant_record is not None:
+            t1 = {**t1, 'inlet_oxidant_substrate': oxidant_record}
         return t1
     split = payload.get('biochemical_split')
     t1 = translated(payload['asm2d_kg_m3'], payload['cations_kmol_m3'], payload['anions_kmol_m3'], fixes, adm1_fixes, split, sulfur)
