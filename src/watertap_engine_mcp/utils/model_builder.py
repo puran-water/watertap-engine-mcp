@@ -2485,12 +2485,17 @@ class ModelBuilder:
 
         HONESTY about the modified-ADM1 package limits:
 
-          * **Soluble-P / struvite proxy (supported, this path).** The struvite unit
-            removes soluble ``S_IP`` at the Mg:P ratio; the precipitated struvite is
-            NOT carried as an mADM1 solid (no metal-phosphate / struvite particulate
-            species exists), so the removed P leaves the modeled liquid and total P
-            does not close inside mADM1's component set. The controlled metric is the
-            liquid soluble ``S_IP``.
+          * **Soluble-P via struvite (supported, this path).** The struvite unit
+            is a MgNH4PO4.6H2O solubility equilibrium: feed and dosed Mg precipitate
+            until the outlet saturation index is 0 (outlet pH solved from the
+            stream's charge balance), removing one mole each of Mg, ammonium N
+            (``S_IN``) and soluble P (``S_IP``) per mole; the unit reports outlet pH,
+            saturation index and N, P and Mg transferred to solids. The solid is
+            NOT carried as an mADM1 component (none exists), so it is reported on
+            the unit, not in the outlet stream. A soluble-P target above the
+            zero-dose equilibrium S_IP, or below what the dose bound can reach as
+            precipitation acidifies the liquid, has no feasible dose. The
+            controlled metric is the liquid soluble ``S_IP``.
           * **Biogas H2S (NOT in the package) is REJECTED, not faked.** modified-ADM1
             has no sulfur/iron state and no vapor H2S species (the vapor package is
             H2O / S_h2 / S_ch4 / S_co2; ``Z_h2s`` is a constant parameter defaulted to
@@ -2498,8 +2503,8 @@ class ModelBuilder:
             structured ModelBuildError rather than dressing a P-only unit as an H2S
             controller.
 
-        Credibility stays screening (the struvite proxy is a deterministic removal
-        surrogate, not a thermodynamic precipitation equilibrium).
+        Credibility stays screening (the struvite unit is an equilibrium with a
+        Davies activity model and a literature Ksp, not calibrated kinetics).
         """
         from pyomo.environ import Constraint, Param, value
         target_metric = str(constraint_spec.get('target_metric') or constraint_spec.get('metric') or 'soluble_p').lower()
@@ -2569,7 +2574,7 @@ class ModelBuilder:
         target_param = getattr(self._flowsheet, param_name)
         setattr(self._flowsheet, constraint_name, Constraint(expr=target_expr == target_param))
         try:
-            self._session.config.runtime_metadata.setdefault('adm1_metal_target_specs', []).append({'dose_unit': dose_unit_id, 'target_unit': str(target_unit), 'target_port': target_port_name, 'target_metric': 'soluble_p', 'target_kg_m3': float(target_kg_m3), 'dose_lower': dose_lower, 'dose_upper': dose_upper, 'constraint_name': constraint_name, 'credibility': 'screening', 'honesty': 'soluble-P struvite proxy; struvite solid not tracked in mADM1; no biogas H2S/FeS state in the package'})
+            self._session.config.runtime_metadata.setdefault('adm1_metal_target_specs', []).append({'dose_unit': dose_unit_id, 'target_unit': str(target_unit), 'target_port': target_port_name, 'target_metric': 'soluble_p', 'target_kg_m3': float(target_kg_m3), 'dose_lower': dose_lower, 'dose_upper': dose_upper, 'constraint_name': constraint_name, 'credibility': 'screening', 'honesty': 'struvite solubility equilibrium (feed + dosed Mg, outlet pH from charge balance, Davies activities, literature Ksp); liquid S_IN, S_IP and S_Mg fall together; the solid is reported on the unit, not carried as an mADM1 component; no biogas H2S/FeS state in the package'})
         except Exception:
             pass
 
