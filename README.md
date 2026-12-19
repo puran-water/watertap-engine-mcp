@@ -62,7 +62,7 @@ See [known issue details](KNOWN-ISSUES.md), [test results](TEST-RESULTS.md), [co
 
 See LICENSE, NOTICE and THIRD-PARTY-NOTICES for the wrapper and retained upstream material. External dependencies retain their own licenses.
 
-Built by [Puran Water](https://puranwater.com).
+Built on [WaterTAP](https://github.com/watertap-org/watertap), [IDAES](https://github.com/IDAES/idaes-pse), [Pyomo](https://github.com/Pyomo/pyomo) and [reaktoro-pse](https://github.com/watertap-org/reaktoro-pse), with biology models derived from [QSDsan](https://github.com/QSD-Group/QSDsan). Adapted as an MCP server by [Puran Water](https://puranwater.com).
 
 Historical source-suite snapshot: 1926 passed, 53 failed, 6 skipped, 2 error. These counts predate the cleaned standalone export; they are not its qualification result. Later repairs covered selected subsets only. See [historical quality scope](HISTORICAL-QUALITY.md).
 
