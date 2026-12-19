@@ -2540,7 +2540,7 @@ def load_zo_parameters(session_id: str, unit_id: str, database: str='default', p
         session_id: Session containing the unit
         unit_id: Zero-order unit to configure
         database: Database name or path
-        process_subtype: Process subtype for parameter lookup
+        process_subtype: Lookup override. Omit to restore the original unit configuration.
 
     Returns:
         Loaded parameters
@@ -2554,6 +2554,10 @@ def load_zo_parameters(session_id: str, unit_id: str, database: str='default', p
     unit_inst = session.units[unit_id]
     if not unit_inst.unit_type.endswith('ZO'):
         return {'error': f"Unit '{unit_id}' is not a zero-order unit (type: {unit_inst.unit_type})"}
+    if process_subtype:
+        unit_inst.zo_config['process_subtype'] = process_subtype
+    else:
+        unit_inst.zo_config.pop('process_subtype', None)
     try:
         from watertap_engine_mcp.utils.model_builder import ModelBuilder
         builder = ModelBuilder(session)
