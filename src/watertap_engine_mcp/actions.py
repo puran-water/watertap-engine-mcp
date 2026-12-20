@@ -6008,7 +6008,7 @@ def _adm1_effluent_payload(builder: Any, time: float=0.0) -> Dict[str, Any]:
     try:
         vapor = digester.vapor_phase[time]
         psat = getattr(vapor, 'pressure_sat', None)
-        biogas = {'headspace_pressure_pa': _v(getattr(vapor, 'pressure', None))}
+        biogas = {'headspace_pressure_pa': _v(getattr(vapor, 'pressure', None)), 'flow_m3_d': (_v(getattr(vapor, 'flow_vol', None)) or 0.0) * 86400.0 if getattr(vapor, 'flow_vol', None) is not None else None, 'temperature_K': _v(getattr(vapor, 'temperature', None))}
         if psat is not None:
             biogas['partial_pressures_pa'] = {j if isinstance(j, str) else j[-1]: _v(psat[j]) for j in psat}
         payload['biogas'] = biogas
