@@ -376,8 +376,8 @@ class RoleResolver:
 
     def is_adm1_recycle_family(self) -> bool:
         """Return ``True`` when the ROLE TAGS form an ADM1 digester train carrying a
-        closed liquid recycle (EGSB recirculation / AnMBR membrane-retentate /
-        anaerobic-contact sludge-return), independent of unit/topology names.
+        closed liquid recycle (EGSB recirculation / retained-CSTR sludge-return),
+        independent of unit/topology names.
 
         ROLES-ONLY classification, complementary to the PR1 non-recycle path: it
         requires the anaerobic digestion role set (``has_adm1_digestion_roles``)

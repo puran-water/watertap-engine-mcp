@@ -12,7 +12,7 @@ ions), the design headspace-pressure boundary, the scaling hint, and metadata.
 
 PR1 ships the UASB only: a single methanogenic digester (one combined
 acid/methane reactor) with an optional biogas take-off. The acid/methane phase
-split, EGSB/AnMBR/contact/two-stage trains, and the full multi-family provider
+split, EGSB/retained-CSTR/two-stage trains, and the full multi-family provider
 are PR2/PR3.
 
 The hard structural contract this provider establishes — and the A4 oracle
@@ -42,49 +42,15 @@ def _adm1_is_particulate(component: str) -> bool:
 
     The particulate species (``X_*``: carbohydrate/protein/lipid substrate, the
     acidogen/acetogen/methanogen biomass, inert particulates, and the PAO storage
-    pools) are the fraction a thickener / membrane retains in the underflow /
-    retentate. Everything else — the solvent, the soluble substrates/products, the
+    pools) are the fraction a thickener / settler retains in the underflow.
+    Everything else — the solvent, the soluble substrates/products, the
     inorganic carbon/nitrogen/phosphorus, the inert solubles, and the strong ions —
-    follows the clarified (overflow / permeate) stream.
+    follows the clarified (overflow) stream.
     """
     return component.startswith('X_')
-
-def _srt_consistent_waste_fraction(*, feed_flow_m3_per_day: float, volume_liquid_m3: float, target_srt_days: float, soluble_clarified_fraction: float, particulate_clarified_fraction: float, fallback: float) -> float:
-    """Return the feasible WAS split implied by SRT + separator hydraulics.
-
-    For the retained-solids ADM1 families, the digester inlet flow is the fresh
-    feed plus recycled retained liquid. With clarified soluble split ``c_s`` and
-    particulate split ``c_p``:
-
-        Q_dig = Q_f / (c_s + (1 - c_s) * w)
-        V / SRT = w * (1 - c_p) * Q_dig
-
-    Solving for the waste split ``w`` gives the seed used while the finite-SRT
-    equation is relaxed for initialization. If the requested SRT is outside the
-    physical range, return the configured fallback so the downstream structured
-    infeasibility report remains honest.
-    """
-    try:
-        q_feed = float(feed_flow_m3_per_day)
-        volume = float(volume_liquid_m3)
-        target = float(target_srt_days)
-        c_soluble = float(soluble_clarified_fraction)
-        c_particulate = float(particulate_clarified_fraction)
-        fallback_value = float(fallback)
-    except (TypeError, ValueError):
-        return fallback
-    if q_feed <= 0 or volume <= 0 or target <= 0:
-        return fallback_value
-    retained_soluble = 1.0 - c_soluble
-    retained_particulate = 1.0 - c_particulate
-    required_purge = volume / target
-    denominator = retained_particulate * q_feed - required_purge * retained_soluble
-    if denominator <= 0:
-        return fallback_value
-    seed = required_purge * c_soluble / denominator
-    return max(0.0001, min(0.95, seed))
 ADM1_RETAINED_SOLIDS_COMPONENTS = tuple((component for component in MODIFIED_ADM1_COMPONENTS if _adm1_is_particulate(component)))
 EGSB_ZERO_RECIRCULATION_EPS = 1e-09
+RETAINED_SOLIDS_SCALE_KG_M3 = 25.0
 ADM1_FEED_DERIVATION_SOURCE = 'generic non-EBPR municipal primary/WAS mesophilic digester seed: low soluble VFA, particulate carbohydrate/protein/lipid/inert COD, small PAO/PHA/XPP, 2500 mg/L as CaCO3 strong-cation alkalinity, 20 d HRT'
 ADM1_FEED_COMPONENT_BASIS: Dict[str, str] = {'S_su': 'kgCOD/m3', 'S_aa': 'kgCOD/m3', 'S_fa': 'kgCOD/m3', 'S_va': 'kgCOD/m3', 'S_bu': 'kgCOD/m3', 'S_pro': 'kgCOD/m3', 'S_ac': 'kgCOD/m3', 'S_h2': 'kgCOD/m3', 'S_ch4': 'kgCOD/m3', 'S_IC': 'kgC/m3', 'S_IN': 'kgN/m3', 'S_IP': 'kgP/m3', 'S_I': 'kgCOD/m3', 'X_ch': 'kgCOD/m3', 'X_pr': 'kgCOD/m3', 'X_li': 'kgCOD/m3', 'X_su': 'kgCOD/m3', 'X_aa': 'kgCOD/m3', 'X_fa': 'kgCOD/m3', 'X_c4': 'kgCOD/m3', 'X_pro': 'kgCOD/m3', 'X_ac': 'kgCOD/m3', 'X_h2': 'kgCOD/m3', 'X_I': 'kgCOD/m3', 'X_PHA': 'kgCOD/m3', 'X_PP': 'kgP/m3', 'X_PAO': 'kgCOD/m3', 'S_K': 'kgK/m3', 'S_Mg': 'kgMg/m3'}
 ADM1_FEED_BOUNDARY_BASIS: Dict[str, str] = {'cations': 'kmol charge-equivalents/m3', 'anions': 'kmol charge-equivalents/m3'}
@@ -142,65 +108,6 @@ class EGSBDigestionConfig(ADM1DigestionConfig):
         """
         r = max(float(self.recirculation_ratio), 0.0)
         return r / (r + 1.0)
-
-@dataclass
-class AnMBRDigestionConfig(ADM1DigestionConfig):
-    """AnMBR (anaerobic membrane bioreactor) preset config.
-
-    A biomass-retaining membrane on the digester liquid outlet (permeate =
-    biomass-free effluent, retentate = concentrated biomass) plus a small waste
-    bleed off the retentate that sets the solids retention; the rest of the
-    retentate recycles to the inlet mixer (the membrane-retentate tear). The
-    membrane split is the solids-separation spec; the bleed split is the SRT/WAS
-    spec — exactly one spec per separation/SRT DOF.
-    """
-    membrane_soluble_permeate_fraction: float = 0.25
-    membrane_particulate_permeate_fraction: float = 0.15
-    membrane_particulate_passage: Optional[float] = None
-    waste_fraction: float = 0.94
-    target_srt_days: float = 25.0
-    retained_solids_max_kg_m3: float = 25.0
-
-    def solids_clarified_fractions(self) -> tuple[float, float]:
-        """Return ``(soluble, particulate)`` permeate component-flow split fractions.
-
-        With a supplied ``membrane_particulate_passage`` the particulate split is
-        soluble_split x passage (permeate particulate concentration = passage x the
-        digester's); otherwise the flow-split field is used as given.
-        """
-        soluble = float(self.membrane_soluble_permeate_fraction)
-        if self.membrane_particulate_passage is not None:
-            return (soluble, soluble * float(self.membrane_particulate_passage))
-        return (soluble, float(self.membrane_particulate_permeate_fraction))
-
-    def srt_consistent_waste_fraction(self) -> float:
-        """Return the WAS split that satisfies the finite-SRT hydraulic balance."""
-        soluble, particulate = self.solids_clarified_fractions()
-        return _srt_consistent_waste_fraction(feed_flow_m3_per_day=float(self.feed_flow_m3_per_day), volume_liquid_m3=float(self.volume_liquid_m3), target_srt_days=float(self.target_srt_days), soluble_clarified_fraction=soluble, particulate_clarified_fraction=particulate, fallback=float(self.waste_fraction))
-
-@dataclass
-class AnaerobicContactDigestionConfig(ADM1DigestionConfig):
-    """Anaerobic-contact (CSTR + thickener + sludge return) preset config.
-
-    A gravity thickener on the digester liquid outlet (clarified overflow =
-    effluent, thickened underflow = concentrated biomass) with a sludge splitter
-    on the underflow returning biomass to the inlet mixer (RAS) and bleeding the
-    remainder to waste. The thickener split is the solids-separation spec; the
-    sludge-return split is the RAS/WAS spec.
-    """
-    thickener_soluble_overflow_fraction: float = 0.25
-    thickener_particulate_overflow_fraction: float = 0.15
-    waste_fraction: float = 0.94
-    target_srt_days: float = 25.0
-    retained_solids_max_kg_m3: float = 25.0
-
-    def solids_clarified_fractions(self) -> tuple[float, float]:
-        """Return ``(soluble, particulate)`` overflow split fractions."""
-        return (float(self.thickener_soluble_overflow_fraction), float(self.thickener_particulate_overflow_fraction))
-
-    def srt_consistent_waste_fraction(self) -> float:
-        """Return the WAS split that satisfies the finite-SRT hydraulic balance."""
-        return _srt_consistent_waste_fraction(feed_flow_m3_per_day=float(self.feed_flow_m3_per_day), volume_liquid_m3=float(self.volume_liquid_m3), target_srt_days=float(self.target_srt_days), soluble_clarified_fraction=float(self.thickener_soluble_overflow_fraction), particulate_clarified_fraction=float(self.thickener_particulate_overflow_fraction), fallback=float(self.waste_fraction))
 RETAINED_SRT_RULE = 'adm1_cstr_retained rates a stated sludge recycle ratio, outlet particulate passage and excess-sludge flow; the SRT is reported (reactor particulate inventory over the particulate that leaves in the effluent and the excess sludge), never set'
 RETAINED_SRT_TARGET_RULE = "adm1_cstr_retained with target_srt_days holds the TOTAL SRT (reactor solids over the effluent's and the excess sludge's) by solving the excess-sludge flow; the recycle ratio and particulate passage are stated (HOUSE-DIGESTER-KERNEL-SRT-HELD-20261220)"
 
@@ -364,14 +271,14 @@ def _adm1_envelope_technology(config: ADM1DigestionConfig) -> Optional[str]:
     """Resolve which technology envelope a preset config is held to.
 
     EGSB configs carry the EGSB envelope. The retained-biomass / two-stage
-    families (AnMBR / contact / two-stage) have no high-rate upflow envelope
+    families (retained CSTR / two-stage) have no high-rate upflow envelope
     defined yet — the gate abstains rather than inventing one. A plain
     ADM1DigestionConfig (the adm1_uasb preset) is honestly a CSTR unless real
     bed geometry is supplied (see ADM1_TECHNOLOGY_ENVELOPE_NOTES).
     """
     if isinstance(config, EGSBDigestionConfig):
         return 'egsb'
-    if isinstance(config, (AnMBRDigestionConfig, AnaerobicContactDigestionConfig, TwoStageDigestionConfig, RetainedCSTRDigestionConfig)):
+    if isinstance(config, (TwoStageDigestionConfig, RetainedCSTRDigestionConfig)):
         return None
     if getattr(config, 'reactor_height_m', None) is not None:
         return 'uasb'
@@ -409,7 +316,7 @@ def check_adm1_technology_envelope(config: ADM1DigestionConfig, solved_concentra
     Returns a list of structured findings:
     ``{"check", "status": "pass"|"fail"|"not_evaluated", "value", "bounds",
     "technology", "units"[, "reason"]}``. Empty for families with no envelope
-    defined (AnMBR / contact / two-stage).
+    defined (retained CSTR / two-stage).
     """
     technology = _adm1_envelope_technology(config)
     if technology is None:
@@ -446,7 +353,7 @@ def adm1_technology_envelope_from_design_parameters(design_parameters: Optional[
     :func:`check_adm1_technology_envelope` with the stamped payload (so the
     stamped ``feed_total_cod_kg_m3`` — which reflects any feed overrides —
     feeds the OLR). Returns ``None`` for families with no envelope defined
-    (AnMBR / contact / two-stage), or when the stamped parameters cannot
+    (retained CSTR / two-stage), or when the stamped parameters cannot
     reconstruct a numeric design basis.
 
     Any "fail" finding forces ``design_grade_convergence=False`` in the block:
@@ -498,13 +405,13 @@ class Adm1FamilyProfile:
     The provider derives the *present* structural family from the graph's roles for
     emission; this profile is the design intent the role graph cannot recover.
 
-    ``family`` is the preset identity (``uasb`` / ``egsb`` / ``anmbr`` /
-    ``contact`` / ``two_stage``). ``recycle_recycle_outlet`` /
+    ``family`` is the preset identity (``uasb`` / ``cstr`` / ``egsb`` /
+    ``cstr_retained`` / ``two_stage``). ``recycle_recycle_outlet`` /
     ``recycle_waste_outlet`` name the totalFlow recuperation splitter's outlets:
-    EGSB fixes the recirculation outlet directly; the AnMBR/contact bleed splitter
+    EGSB fixes the recirculation outlet directly; the retained CSTR's sludge splitter
     fixes the waste (WAS) outlet and the recycle is the complement.
     ``solids_clarified_outlet`` names the componentFlow solids separator's
-    clarified (overflow / permeate) outlet — the side the biomass-retention split
+    clarified (overflow) outlet — the side the biomass-retention split
     is fixed on.
     """
     include_gas_phase: bool = True
@@ -615,7 +522,7 @@ class Adm1PresetProvider(DefaultProvider):
         For the recycle families this also fixes one separation spec per recycle/SRT
         degree of freedom: the biomass-retaining solids separator's per-component
         split (the separation property, analogous to the ASM2D clarifier splits).
-        EGSB fixes its recirculation split directly. The AnMBR/contact WAS split is
+        EGSB fixes its recirculation split directly. The retained CSTR's WAS split is
         deliberately not fixed in the base template: the provider emits a finite-SRT
         retained-solids process constraint that frees that split and closes the same
         DOF with a physical inert-purge equation.
@@ -659,10 +566,9 @@ class Adm1PresetProvider(DefaultProvider):
     def _solids_separation_fixes(self, topology: RoleResolvedTopology) -> List[Dict[str, Any]]:
         """Fix the biomass-retaining (componentFlow) solids separator's splits.
 
-        For the AnMBR membrane / contact thickener: the clarified (permeate /
-        overflow) outlet keeps the solubles + solvent + strong ions and rejects the
+        For the retained CSTR's outlet settler: the clarified (overflow) outlet keeps the solubles + solvent + strong ions and rejects the
         particulate biomass. One ``split_fraction[0, clarified, comp]`` per
-        component is fixed (the separation property); the thickened/retentate side
+        component is fixed (the separation property); the underflow side
         is the complement (``sum == 1``). This is the single solids-separation spec.
         """
         if not self.profile.include_solids_separation:
@@ -682,9 +588,9 @@ class Adm1PresetProvider(DefaultProvider):
         """Fix the totalFlow recuperation splitter's single recycle/SRT spec.
 
         EGSB: the recirculation outlet split fraction (``R / (R + 1)``) — the
-        recirculation:feed ratio. AnMBR / contact: the WAS outlet is closed by the
-        default SRT process constraint, so no fixed split is emitted here unless a
-        custom config explicitly disables ``target_srt_days``.
+        recirculation:feed ratio. Retained CSTR: the WAS outlet is closed by the
+        SRT process constraint when ``target_srt_days`` is held; otherwise the
+        stated waste split is fixed.
         """
         if not self.profile.include_recuperation:
             return []
@@ -717,7 +623,7 @@ class Adm1PresetProvider(DefaultProvider):
         + acid/base equilibria + Henry-law gas transfer; the mADM1 kinetics stay
         constant-parameter (not Arrhenius temperature-corrected).
 
-        AnMBR/contact also carry a default finite-SRT retained-solids closure: the
+        A retained CSTR with its SRT held carries a finite-SRT retained-solids closure: the
         WAS split is freed and one SRT equation purges retained solids, including
         inert ``X_I``, at a finite inventory residence time. That is the structural
         replacement for the old fixed bleed split, which forced pathological retained
@@ -749,13 +655,11 @@ class Adm1PresetProvider(DefaultProvider):
             return []
         retained_streams: List[Dict[str, str]] = []
         separator_id = topology.single_id(UnitRole.ANAEROBIC_THICKENER)
-        retained_outlet = {'permeate': 'retentate', 'overflow': 'underflow'}.get(str(self.profile.solids_clarified_outlet))
         effluent_streams: List[Dict[str, str]] = []
-        if separator_id is not None and retained_outlet is not None:
-            retained_streams.append({'unit': separator_id, 'port': retained_outlet})
-            if self.profile.family == 'cstr_retained':
-                effluent_streams.append({'unit': separator_id, 'port': str(self.profile.solids_clarified_outlet)})
-        max_solids = float(getattr(self.config, 'retained_solids_max_kg_m3', 25.0))
+        if separator_id is not None and self.profile.solids_clarified_outlet == 'overflow':
+            retained_streams.append({'unit': separator_id, 'port': 'underflow'})
+            effluent_streams.append({'unit': separator_id, 'port': 'overflow'})
+        max_solids = RETAINED_SOLIDS_SCALE_KG_M3
         components = list(ADM1_RETAINED_SOLIDS_COMPONENTS)
         waste_seed = float(getattr(self.config, 'waste_fraction', 0.2))
         srt_seed = getattr(self.config, 'srt_consistent_waste_fraction', None)
@@ -1142,84 +1046,6 @@ class EGSBTemplate(_ADM1BaseTemplate):
         return [{'src_unit': u.feed, 'src_port': 'outlet', 'dest_unit': u.mixer, 'dest_port': 'feed_water'}, {'src_unit': u.mixer, 'src_port': 'outlet', 'dest_unit': u.digester, 'dest_port': 'inlet'}, {'src_unit': u.digester, 'src_port': 'liquid_outlet', 'dest_unit': u.recuperation, 'dest_port': 'inlet'}, {'src_unit': u.recuperation, 'src_port': 'forward', 'dest_unit': u.effluent, 'dest_port': 'inlet'}, {'src_unit': u.recuperation, 'src_port': 'recirculation', 'dest_unit': u.mixer, 'dest_port': 'recycle', 'tear_stream': True, 'tear_rationale': 'EGSB upflow liquid recirculation loop'}, {'src_unit': u.digester, 'src_port': 'vapor_outlet', 'dest_unit': u.biogas, 'dest_port': 'inlet'}]
 
 @dataclass
-class AnMBRTemplateUnits:
-    """Unit ids for the AnMBR membrane-retentate-recycle template."""
-    feed: str = 'Feed'
-    mixer: str = 'RecycleMixer'
-    digester: str = 'Digester'
-    membrane: str = 'Membrane'
-    bleed: str = 'RetentateBleed'
-    effluent: str = 'Permeate'
-    waste: str = 'WasteSludge'
-    biogas: str = 'Biogas'
-
-class AnMBRTemplate(_ADM1BaseTemplate):
-    """AnMBR preset: methanogenic digester + biomass-retaining membrane recycle.
-
-    Topology: feed -> recycle Mixer -> AD (methanogenic) -> membrane Separator
-    (permeate = biomass-free effluent; retentate = concentrated biomass) ->
-    retentate bleed Separator (waste bleed sets SRT; the recycle returns biomass to
-    the Mixer — the membrane-retentate tear). The membrane split is the solids
-    spec; the bleed split is the SRT/WAS spec.
-    """
-    config_class = AnMBRDigestionConfig
-
-    @classmethod
-    def default_units(cls) -> AnMBRTemplateUnits:
-        return AnMBRTemplateUnits()
-
-    @classmethod
-    def family_profile(cls) -> Adm1FamilyProfile:
-        return Adm1FamilyProfile(include_gas_phase=True, include_recuperation=True, include_solids_separation=True, family='anmbr', recycle_recycle_outlet='recycle', recycle_waste_outlet='waste', solids_clarified_outlet='permeate')
-
-    def get_units(self) -> List[Dict[str, Any]]:
-        u = self.units
-        return [{'unit_id': u.feed, 'unit_type': 'Feed', 'config': {}, 'role': UnitRole.FEED.value}, self._recycle_mixer_spec(u.mixer), self._ad_unit_spec(u.digester, UnitRole.ANAEROBIC_METHANOGENIC.value, 0), self._separator_spec(u.membrane, UnitRole.ANAEROBIC_THICKENER.value, ['permeate', 'retentate'], 'componentFlow'), self._separator_spec(u.bleed, UnitRole.ANAEROBIC_RECUPERATION.value, ['waste', 'recycle'], 'totalFlow'), {'unit_id': u.effluent, 'unit_type': 'Product', 'config': {}, 'role': UnitRole.PRODUCT_EFFLUENT.value}, {'unit_id': u.waste, 'unit_type': 'Product', 'config': {}, 'role': UnitRole.PRODUCT_WASTE.value}, self._biogas_unit_spec(u.biogas)]
-
-    def get_connections(self) -> List[Dict[str, Any]]:
-        u = self.units
-        return [{'src_unit': u.feed, 'src_port': 'outlet', 'dest_unit': u.mixer, 'dest_port': 'feed_water'}, {'src_unit': u.mixer, 'src_port': 'outlet', 'dest_unit': u.digester, 'dest_port': 'inlet'}, {'src_unit': u.digester, 'src_port': 'liquid_outlet', 'dest_unit': u.membrane, 'dest_port': 'inlet'}, {'src_unit': u.membrane, 'src_port': 'permeate', 'dest_unit': u.effluent, 'dest_port': 'inlet'}, {'src_unit': u.membrane, 'src_port': 'retentate', 'dest_unit': u.bleed, 'dest_port': 'inlet'}, {'src_unit': u.bleed, 'src_port': 'waste', 'dest_unit': u.waste, 'dest_port': 'inlet'}, {'src_unit': u.bleed, 'src_port': 'recycle', 'dest_unit': u.mixer, 'dest_port': 'recycle', 'tear_stream': True, 'tear_rationale': 'AnMBR membrane-retentate biomass recycle loop'}, {'src_unit': u.digester, 'src_port': 'vapor_outlet', 'dest_unit': u.biogas, 'dest_port': 'inlet'}]
-
-@dataclass
-class AnaerobicContactTemplateUnits:
-    """Unit ids for the anaerobic-contact (thickener + sludge-return) template."""
-    feed: str = 'Feed'
-    mixer: str = 'RecycleMixer'
-    digester: str = 'Digester'
-    thickener: str = 'Thickener'
-    sludge: str = 'SludgeSplitter'
-    effluent: str = 'LiquidEffluent'
-    waste: str = 'WasteSludge'
-    biogas: str = 'Biogas'
-
-class AnaerobicContactTemplate(_ADM1BaseTemplate):
-    """Anaerobic-contact preset: CSTR digester + thickener + sludge return.
-
-    Topology: feed -> recycle Mixer -> AD (methanogenic) -> thickener Separator
-    (clarified overflow = effluent; thickened underflow = concentrated biomass) ->
-    sludge Separator (waste bleed sets SRT; the recycle (RAS) returns biomass to
-    the Mixer — the recuperation tear). The thickener split is the solids spec; the
-    sludge-return split is the RAS/WAS spec.
-    """
-    config_class = AnaerobicContactDigestionConfig
-
-    @classmethod
-    def default_units(cls) -> AnaerobicContactTemplateUnits:
-        return AnaerobicContactTemplateUnits()
-
-    @classmethod
-    def family_profile(cls) -> Adm1FamilyProfile:
-        return Adm1FamilyProfile(include_gas_phase=True, include_recuperation=True, include_solids_separation=True, family='contact', recycle_recycle_outlet='recycle', recycle_waste_outlet='waste', solids_clarified_outlet='overflow')
-
-    def get_units(self) -> List[Dict[str, Any]]:
-        u = self.units
-        return [{'unit_id': u.feed, 'unit_type': 'Feed', 'config': {}, 'role': UnitRole.FEED.value}, self._recycle_mixer_spec(u.mixer), self._ad_unit_spec(u.digester, UnitRole.ANAEROBIC_METHANOGENIC.value, 0), self._separator_spec(u.thickener, UnitRole.ANAEROBIC_THICKENER.value, ['overflow', 'underflow'], 'componentFlow'), self._separator_spec(u.sludge, UnitRole.ANAEROBIC_RECUPERATION.value, ['waste', 'recycle'], 'totalFlow'), {'unit_id': u.effluent, 'unit_type': 'Product', 'config': {}, 'role': UnitRole.PRODUCT_EFFLUENT.value}, {'unit_id': u.waste, 'unit_type': 'Product', 'config': {}, 'role': UnitRole.PRODUCT_WASTE.value}, self._biogas_unit_spec(u.biogas)]
-
-    def get_connections(self) -> List[Dict[str, Any]]:
-        u = self.units
-        return [{'src_unit': u.feed, 'src_port': 'outlet', 'dest_unit': u.mixer, 'dest_port': 'feed_water'}, {'src_unit': u.mixer, 'src_port': 'outlet', 'dest_unit': u.digester, 'dest_port': 'inlet'}, {'src_unit': u.digester, 'src_port': 'liquid_outlet', 'dest_unit': u.thickener, 'dest_port': 'inlet'}, {'src_unit': u.thickener, 'src_port': 'overflow', 'dest_unit': u.effluent, 'dest_port': 'inlet'}, {'src_unit': u.thickener, 'src_port': 'underflow', 'dest_unit': u.sludge, 'dest_port': 'inlet'}, {'src_unit': u.sludge, 'src_port': 'waste', 'dest_unit': u.waste, 'dest_port': 'inlet'}, {'src_unit': u.sludge, 'src_port': 'recycle', 'dest_unit': u.mixer, 'dest_port': 'recycle', 'tear_stream': True, 'tear_rationale': 'Anaerobic-contact sludge-return (RAS) recycle loop'}, {'src_unit': u.digester, 'src_port': 'vapor_outlet', 'dest_unit': u.biogas, 'dest_port': 'inlet'}]
-
-@dataclass
 class RetainedCSTRTemplateUnits:
     """Unit ids for adm1_cstr_retained. The reduced (R = 0, W = 0) build uses feed, digester, effluent and biogas only,
     the adm1_cstr ids."""
@@ -1236,7 +1062,7 @@ class RetainedKernelCSTRTemplate(KernelCSTRTemplate):
     """adm1_cstr_retained: the low-rate (ADI BVF-style) digester on the SHARED mADM1 kernel with its solids retention.
 
     The digester is ``KernelCSTRTemplate``'s (the shared kernel, built with sulfur and iron when the feed carries them,
-    the opt-in organic-sulfur extension as there); the topology is ``AnaerobicContactTemplate``'s: feed -> recycle Mixer
+    the opt-in organic-sulfur extension as there); the topology is the anaerobic-contact one: feed -> recycle Mixer
     -> AD (methanogenic) -> outlet settler (componentFlow: overflow = effluent, underflow = retained sludge) -> sludge
     splitter (waste = excess sludge, recycle = the sludge return to the Mixer, the tear). The BVF's internal outlet
     settling zone and gas-liquid-solids separation are idealised as that settler; its volume is not a second tank.

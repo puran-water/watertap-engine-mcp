@@ -63,7 +63,7 @@ def template_geometry(template_name, config):
 
     def need(field, unit):
         value = config.get(field)
-        kind = 'CSTR_Injection' if field.startswith('aerobic') else 'CSTR' if name.startswith('asm2d') else 'Separator: AnMBR membrane' if field == 'membrane_particulate_passage' else 'OutletSettler/SludgeSplitter: low-rate retention' if field in RETAINED_RETENTION_FIELDS else 'AnMBR retained-solids SRT' if field == 'target_srt_days' else 'AD' if name.startswith('adm1') else 'ReverseOsmosis0D' if name == 'ro_train' else 'Nanofiltration0D' if name == 'nf_softening' else 'Electrodialysis1D' if name.startswith('ed_') else 'Evaporator'
+        kind = 'CSTR_Injection' if field.startswith('aerobic') else 'CSTR' if name.startswith('asm2d') else 'OutletSettler/SludgeSplitter: low-rate retention' if field in RETAINED_RETENTION_FIELDS else 'retained-solids SRT' if field == 'target_srt_days' else 'AD' if name.startswith('adm1') else 'ReverseOsmosis0D' if name == 'ro_train' else 'Nanofiltration0D' if name == 'nf_softening' else 'Electrodialysis1D' if name.startswith('ed_') else 'Evaporator'
         values[field] = (require_number(value, field, unit, f'{name} ({kind})'), unit)
     if name.startswith('asm2d'):
         if name == 'asm2d_mbr_aerobic':
@@ -119,14 +119,6 @@ def template_geometry(template_name, config):
             carried = sorted((field for field in RETAINED_RETENTION_FIELDS if field in (config.get('seed_bindings') or {}) or config.get(field) is not None))
             if carried:
                 raise RatingGeometryError(f"{name}: stage (b) supplies a low-rate digester's retention ({', '.join(carried)}) that {name} cannot represent; rate adm1_cstr_retained, never a digester that silently drops it.")
-        membrane_fields = ('membrane_particulate_passage',)
-        if name == 'adm1_anmbr':
-            need('membrane_particulate_passage', 'fraction')
-            need('target_srt_days', 'd')
-        else:
-            carried = sorted((field for field in membrane_fields if field in (config.get('seed_bindings') or {}) or config.get(field) is not None))
-            if carried:
-                raise RatingGeometryError(f'{name}: stage (b) supplies an AnMBR membrane ({', '.join(carried)}) that {name} cannot represent; rate adm1_anmbr, never a digester that silently drops the membrane.')
     elif name == 'ro_train':
         vessels = config.get('stage_vessels')
         if vessels is not None:
@@ -179,57 +171,11 @@ GEOMETRY_UNITS = {name: 'm' for name in GEOMETRY_VARIABLES}
 GEOMETRY_UNITS.update({'area': 'm2', 'volume': 'm3', 'volume_liquid': 'm3', 'volume_vapor': 'm3', 'headspace_wetted_area': 'm2', 'volume_suspension': 'm3', 'reactor_volume': 'm3', 'spacer_porosity': 'dimensionless', 'bed_porosity': 'dimensionless', 'cell_triplet_num': 'count', 'cell_pair_num': 'count'})
 
 def _split_fraction_index(var_name):
-    """``split_fraction[0,permeate,X_su]`` -> ("permeate", "X_su"), else None."""
+    """``split_fraction[0,overflow,X_su]`` -> ("overflow", "X_su"), else None."""
     if not var_name.startswith('split_fraction[') or not var_name.endswith(']'):
         return None
     parts = [part.strip() for part in var_name[len('split_fraction['):-1].split(',')]
     return (parts[1], parts[2]) if len(parts) == 3 else None
-
-def _bind_membrane_passage(passage, session_spec):
-    """The AnMBR membrane's compiled particulate splits must carry the stage-(b) passage.
-
-    Each particulate component's permeate split must equal the solvent's permeate
-    split x the passage (permeate particulate concentration = passage x the
-    digester's), and stays a fixed native quantity checked again after the solve.
-    """
-    separators = [unit for unit in session_spec['units'] if getattr(unit.get('role'), 'value', unit.get('role', '')) == 'anaerobic_thickener']
-    if len(separators) != 1:
-        raise RatingGeometryError(f'membrane_particulate_passage [fraction] needs exactly one AnMBR membrane separator; the compiled template has {len(separators)}')
-    from watertap_engine_mcp.core.property_registry import PropertyPackageType
-    from watertap_engine_mcp.templates.adm1 import separator_components
-    separator = separators[0]
-    package = session_spec.get('property_package')
-    if isinstance(package, str):
-        package = PropertyPackageType.__members__.get(package)
-    if not isinstance(package, PropertyPackageType) or not package.name.startswith('MODIFIED_ADM1'):
-        raise RatingGeometryError('membrane_particulate_passage [fraction] needs a modified ADM1 package')
-    required = set(separator_components(package))
-    splits = {}
-    for fix in session_spec.get('dof_fixes', []):
-        index = _split_fraction_index(fix['var_name']) if fix['unit_id'] == separator['unit_id'] else None
-        if index is not None:
-            outlet, component = index
-            time = fix['var_name'].split('[', 1)[1].split(',', 1)[0].strip()
-            if outlet != 'permeate' or time not in {'0', '0.0'} or component in splits or (component not in required):
-                raise RatingGeometryError(f'membrane_particulate_passage [fraction] requires one time-zero permeate split per component, got {fix['var_name']!r}')
-            splits[component] = (outlet, fix)
-    if 'H2O' not in splits:
-        raise RatingGeometryError(f'{separator['unit_id']} (Separator): the compiled membrane fixes no solvent permeate split; the stage (b) membrane_particulate_passage [fraction] cannot be carried')
-    missing = required.difference(splits)
-    if missing:
-        raise RatingGeometryError(f'membrane_particulate_passage [fraction] missing permeate splits for {sorted(missing)}')
-    solvent = float(splits['H2O'][1]['value'])
-    rows = []
-    for component, (outlet, fix) in sorted(splits.items()):
-        if not component.startswith('X_'):
-            continue
-        expected = solvent * float(passage)
-        if not math.isclose(float(fix['value']), expected, rel_tol=1e-12, abs_tol=1e-15):
-            raise RatingGeometryError(f'{separator['unit_id']} (Separator).{fix['var_name']}: compiled particulate split {fix['value']} differs from stage (b) membrane_particulate_passage x solvent split = {expected}')
-        rows.append({**fix, 'unit_type': separator['unit_type'], 'source_field': 'membrane_particulate_passage', 'unit': 'fraction'})
-    if not rows:
-        raise RatingGeometryError(f'{separator['unit_id']} (Separator): the compiled membrane fixes no particulate split; the stage (b) membrane_particulate_passage [fraction] was dropped')
-    return rows
 
 def _bind_srt_target(target_srt_days, session_spec):
     """The compiled retained-solids SRT closure must target the stage-(b) SRT exactly."""
@@ -331,9 +277,6 @@ def bind_native_geometry(contract, session_spec):
         if expected is None or not math.isclose(float(fix['value']), expected, rel_tol=1e-12, abs_tol=1e-12):
             raise RatingGeometryError(f'{fix['unit_id']} ({unit['unit_type']}).{fix['var_name']}: compiled geometry {fix['value']} differs from stage (b) {field}={expected}')
         rows.append({**fix, 'unit_type': unit['unit_type'], 'source_field': field, 'unit': GEOMETRY_UNITS[variable]})
-    if 'membrane_particulate_passage' in inputs:
-        rows.extend(_bind_membrane_passage(inputs['membrane_particulate_passage'], session_spec))
-        consumed.add('membrane_particulate_passage')
     if 'target_srt_days' in inputs:
         rows.append(_bind_srt_target(inputs['target_srt_days'], session_spec))
         consumed.add('target_srt_days')

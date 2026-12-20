@@ -3804,7 +3804,7 @@ class FlowsheetInitializer:
                 continue
 
     def _is_adm1_retained_solids_recycle(self, units: Dict[str, Any]) -> bool:
-        """Return True for AnMBR/contact-style ADM1 retained-solids recycles."""
+        """Return True for retained-CSTR ADM1 retained-solids recycles."""
         if self._primary_srt_target_spec() is None:
             return False
         try:
@@ -3890,8 +3890,7 @@ class FlowsheetInitializer:
         substitution (roadmap A4 PR2).
 
         The structural analogue of the ASM2D / gas-membrane recycle closures, for
-        the EGSB recirculation, AnMBR membrane-retentate, and anaerobic-contact
-        sludge-return loops: open the explicit recycle tear, initialize the acyclic
+        the EGSB recirculation and the retained CSTR's sludge-return loops: open the explicit recycle tear, initialize the acyclic
         cascade (feed -> mixer -> digester -> separator(s) -> products) once, then
         close the torn recycle inlet by damped successive substitution (ramping the
         blend factor 0.3 -> 0.7 -> 1.0) until the recycle state stops moving. The

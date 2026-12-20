@@ -3581,13 +3581,6 @@ def _universal_template_config(*, engine_template_name: str, basis: Any, fractio
         wetted_area = _universal_geometry_input(design_targets, 'headspace_wetted_area_m2')
         if wetted_area is not None:
             config['headspace_wetted_area_m2'] = wetted_area
-        if engine_template_name == 'adm1_anmbr':
-            passage = _universal_geometry_input(design_targets, 'membrane_particulate_passage')
-            if passage is not None:
-                config['membrane_particulate_passage'] = passage
-            srt = _universal_geometry_input(design_targets, 'target_srt_days')
-            if srt is not None:
-                config['target_srt_days'] = srt
         if engine_template_name == 'adm1_cstr_retained':
             for field in ('recycle_ratio', 'particulate_passage', 'waste_flow_m3_per_day'):
                 stated = (design_targets or {}).get(field)
@@ -6178,9 +6171,8 @@ def _solve_built_adm1_session(*, session_id: str, template_label: str, requested
             print(f'Warning: failed to persist ADM1 solved_state/process_diagnostics for session {session_id}: {exc}', file=sys.stderr)
         effluent_payload = _adm1_effluent_payload(builder)
         external: Dict[str, Any] = {}
-        if template_label in ('adm1_anmbr', 'adm1_contact', 'adm1_egsb'):
+        if template_label == 'adm1_egsb':
             from watertap_engine_mcp.results.adm1_outlets import external_products
-            external['digester_volume_liquid_m3'] = design_parameters.get('digester_volume_liquid_m3')
             try:
                 external_products(template_label, builder.get_units(), effluent_payload, external)
             except (KeyError, ValueError, TypeError, AttributeError, ArithmeticError) as exc:
@@ -6229,7 +6221,7 @@ def _solve_built_adm1_session(*, session_id: str, template_label: str, requested
     if isinstance(failed_volume_m3, (int, float)) and float(failed_volume_m3) > 10000.0 and isinstance(failed_hrt_days, (int, float)):
         remediation.append(f"The digester failed at a large absolute liquid volume ({float(failed_volume_m3):,.0f} m3 at HRT {float(failed_hrt_days):.1f} d). Pass an explicit design-basis HRT via design_targets={{'target_hrt_days': ...}} (e.g. 15 d, a standard mesophilic CSTR value inside the 10-40 d technology envelope) to size a smaller basin: initialization robustness degrades with absolute volume, not digestion physics.")
     report = _universal_infeasibility_report(model_family='adm1', solver_status='pipeline_failed', termination_condition='adm1_solve_not_optimal', message=result.message or 'ADM1 digester solve did not reach optimal.', remediation=remediation, diagnostic_basis={'session_id': session_id, 'failure': failure_details, 'hydraulic_retention_time_days': failed_hrt_days, 'digester_volume_liquid_m3': failed_volume_m3})
-    return SolveResult(status='infeasible_structured', solution_quality='infeasible_structured', solve_seconds=time.monotonic() - started, effluent={} if template_label in ('adm1_anmbr', 'adm1_contact', 'adm1_egsb') else _adm1_effluent_payload(builder), design_parameters_settled={'digester_state': digester_state}, stream_closure={}, diagnostics=base_diagnostics, solver_infeasibility_report=report, flowsheet_svg=flowsheet_svg, artifact_id='', artifact_path='', warnings=warnings)
+    return SolveResult(status='infeasible_structured', solution_quality='infeasible_structured', solve_seconds=time.monotonic() - started, effluent={} if template_label == 'adm1_egsb' else _adm1_effluent_payload(builder), design_parameters_settled={'digester_state': digester_state}, stream_closure={}, diagnostics=base_diagnostics, solver_infeasibility_report=report, flowsheet_svg=flowsheet_svg, artifact_id='', artifact_path='', warnings=warnings)
 
 def _adm1_feed_from_basis(*, feedstock_class, influent_basis, plant_flow_kld, overrides):
     """ADM1_FEED_BASIS_RULE: the design-target feed of a bulk influent basis, fractionated by its registered feedstock
@@ -6681,9 +6673,9 @@ def _solve_designed_adm1_graph(*, designed_graph: Dict[str, Any], topology: 'Rol
     families now reach strict-optimal on the healthy canonical defaults). The result
     carries ``topology_source='designed_graph'``.
     """
-    from watertap_engine_mcp.utils.simulation_seed_compiler import RoleGraphValidationError, TOPOLOGY_SOURCE_DESIGNED_GRAPH, _adm1_provider_for_topology, _adm1_separator_outlet_names, compile_role_graph, session_spec_to_build_topology
-    provider = _adm1_provider_for_topology(topology, template_config, separator_outlets=_adm1_separator_outlet_names(designed_graph))
+    from watertap_engine_mcp.utils.simulation_seed_compiler import RoleGraphValidationError, TOPOLOGY_SOURCE_DESIGNED_GRAPH, _adm1_provider_for_topology, compile_role_graph, session_spec_to_build_topology
     try:
+        provider = _adm1_provider_for_topology(topology, template_config)
         plan = compile_role_graph(graph=designed_graph, provider=provider, topology_source=TOPOLOGY_SOURCE_DESIGNED_GRAPH)
     except RoleGraphValidationError as exc:
         report = _universal_infeasibility_report(model_family='adm1', solver_status='not_started', termination_condition='designed_graph_role_validation_failed', message=exc.payload.get('message', str(exc)), remediation=['Add the missing role-tagged units listed in diagnostics.missing_roles.', 'Or route this tender to the named adm1_* preset (diagnostics.nearest_preset) explicitly; the designed graph is NOT silently replaced by a preset.'], diagnostic_basis=exc.payload)
@@ -9145,6 +9137,8 @@ def evaluate_flowsheet(session_id: str, perturbed_inputs: Optional[Dict[str, Any
         An unaccepted point always reads solution_quality "infeasible_structured", which is not a verdict on the
         point: ``point_status`` says whether the solver found it infeasible or it was never evaluated.
         ``solver_infeasibility_report`` is the solver's report, None where ``diagnostic_available`` is false.
+        With a Condenser, an unaccepted point adds ``condenser_saturation``: outlet pressure less the WATER
+        saturation pressure at its fixed outlet temperature (margin_Pa, None unless fixed inputs set both).
     """
     from watertap_engine_mcp.solver.pipeline import HygienePipeline, PipelineConfig
     from watertap_engine_mcp.utils.model_builder import ModelBuilder
@@ -9215,6 +9209,9 @@ def evaluate_flowsheet(session_id: str, perturbed_inputs: Optional[Dict[str, Any
     else:
         failed_stage, reason_code, ran = _classify_evaluation_failure(result, details, history)
         failure_fields = _evaluation_failure_fields(failed_stage, reason_code, optimization_ran=ran, report=_universal_report_from_job({'details': details}))
+        margins = _condenser_saturation_margins(clone, units)
+        if margins:
+            failure_fields['condenser_saturation'] = margins
     payload: Dict[str, Any] = {'converged': converged, 'optimal': optimal, 'near_feasible_accepted': near_feasible_accepted, 'solution_quality': solution_quality, 'residual_basis': residual_basis, **failure_fields, 'status': 'optimal' if optimal else 'near_feasible' if converged and near_feasible_accepted else details.get('convergence_status') or ('converged' if converged else 'not_optimal'), 'termination_condition': termination, 'pipeline_state': pipeline_state, 'perturbations_applied': perturbations_applied, 'warm_started_variables': warm_started, 'warm_start_source': warm_start_source, 'skip_initialization': skip_initialization_effective, 'warnings': list(getattr(result, 'warnings', []) or [])}
     if converged:
         try:
@@ -9242,6 +9239,37 @@ def _evaluation_failure_fields(failed_stage: Optional[str], reason_code: Optiona
         fields['solver_infeasibility_report'] = report
         fields['diagnostic_available'] = report is not None
     return fields
+
+def _condenser_saturation_margins(session: Any, units: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Each Condenser's outlet pressure less the active package's saturation pressure, in Pa.
+
+    Given only where fixed inputs set both: the outlet temperature, and the pressure fixed at the inlet or at the
+    port that feeds it untranslated. Otherwise margin_Pa is None; nothing is clamped or re-solved."""
+    import pyomo.environ as pyo
+    from pyomo.util.calc_var_value import calculate_variable_from_constraint
+    rows = []
+    for unit_id, unit in session.units.items():
+        if unit.unit_type != 'Condenser' or unit_id not in units:
+            continue
+        volume = units[unit_id].control_volume
+        temperature = volume.properties_out[0].temperature
+        pressure = volume.properties_in[0].pressure
+        if not pressure.fixed and getattr(volume, 'deltaP', None) is None:
+            arc = next((c for c in session.connections if c.dest_unit == unit_id and c.dest_port == 'inlet'), None)
+            port = getattr(units.get(arc.source_unit), arc.source_port, None) if arc and (not arc.translator_id) else None
+            if port is not None and port.pressure[0].fixed:
+                pressure = port.pressure[0]
+        determined = temperature.fixed and pressure.fixed and (getattr(volume, 'deltaP', None) is None)
+        row = {'unit_id': unit_id, 'temperature_K': pyo.value(temperature) if temperature.fixed else None, 'pressure_Pa': pyo.value(pressure) if determined else None, 'saturation_pressure_Pa': None, 'margin_Pa': None}
+        if determined:
+            state = volume.properties_out[0]
+            held = state.pressure_sat.value
+            calculate_variable_from_constraint(state.pressure_sat, state.eq_pressure_sat)
+            row['saturation_pressure_Pa'] = pyo.value(state.pressure_sat)
+            state.pressure_sat.set_value(held, skip_validation=True)
+            row['margin_Pa'] = row['pressure_Pa'] - row['saturation_pressure_Pa']
+        rows.append(row)
+    return rows
 
 def _sanitized_reason_code(code: str) -> str:
     """Upper snake, letters/digits/underscore only, at most 64 characters (no paths, no exception text)."""

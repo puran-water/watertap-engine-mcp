@@ -32,7 +32,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from watertap_engine_mcp.core.default_provider import DefaultProvider, RoleResolvedTopology
 from watertap_engine_mcp.core.property_registry import PropertyPackageType
 from watertap_engine_mcp.core.roles import ADM1_SINGLE_STAGE_REQUIRED_ROLES, ADM1_TWO_STAGE_REQUIRED_ROLES, ASM2D_MBR_RETENTATE_RECYCLE_REQUIRED_ROLES, ASM2D_MLE_RECYCLE_REQUIRED_ROLES, RoleResolver, UnitRole, normalize_role
-from watertap_engine_mcp.templates.adm1 import Adm1PresetProvider, AnaerobicContactTemplate, AnMBRTemplate, EGSBTemplate, TwoStageTemplate, UASBTemplate
+from watertap_engine_mcp.templates.adm1 import Adm1PresetProvider, EGSBTemplate, TwoStageTemplate, UASBTemplate
 from watertap_engine_mcp.templates.asm2d import ASM2DBiologicalConfig, ASM2DMBRMLEPOSTTemplate, ASM2DMBRAerobicTemplate, ASM2DMBRMLETemplate, ASM2DMLEPOSTTemplate, ASM2DMLETemplate, Asm2dPresetProvider
 from watertap_engine_mcp.templates.registry import _coerce_config_kwargs, declared_recycle_ratio_vars
 TOPOLOGY_SOURCE_DESIGNED_GRAPH = 'designed_graph'
@@ -600,32 +600,10 @@ def _asm2d_provider_for_topology(topology: RoleResolvedTopology, config: ASM2DBi
     preset_name = _asm2d_preset_name_from_topology(topology)
     profile = _ASM2D_PRESET_CLASSES[preset_name].family_profile()
     return Asm2dPresetProvider(profile, config)
-_ADM1_PRESET_CLASSES = {'uasb': UASBTemplate, 'egsb': EGSBTemplate, 'anmbr': AnMBRTemplate, 'contact': AnaerobicContactTemplate, 'two_stage': TwoStageTemplate}
-_ANMBR_OUTLET_NAMES = frozenset({'permeate', 'retentate'})
-_CONTACT_OUTLET_NAMES = frozenset({'overflow', 'underflow', 'clarified'})
+_ADM1_PRESET_CLASSES = {'uasb': UASBTemplate, 'egsb': EGSBTemplate, 'two_stage': TwoStageTemplate}
+RETAINED_DIGESTER_GRAPH_REFUSAL = 'a designed anaerobic graph with a solids separator (anaerobic_thickener: AnMBR membrane or contact thickener) has no designed-graph family: rate it as adm1_cstr_retained (the kernel CSTR inside its separator with the particulate passage, sludge return and SRT stated; HOUSE-DIGESTER-KERNEL-SRT-HELD-20261220)'
 
-def _adm1_separator_outlet_names(graph: Dict[str, Any]) -> frozenset[str]:
-    """Collect the candidate solids-separator outlet names from a designed graph.
-
-    Reads both the per-unit ``config['outlet_list']`` (the Separator construction
-    spec) and the connection ``src_port`` names — the AnMBR-vs-contact discriminating
-    signal :func:`_adm1_family_from_topology` keys on. Lower-cased; the recycle/waste
-    bleed names (shared by both families) are harmless because they match neither
-    discriminating signature.
-    """
-    names: set[str] = set()
-    for unit in graph.get('units', []) or []:
-        config = unit.get('config') or {}
-        for name in config.get('outlet_list') or []:
-            if name:
-                names.add(str(name).strip().lower())
-    for conn in graph.get('connections', []) or []:
-        port = conn.get('src_port')
-        if port:
-            names.add(str(port).strip().lower())
-    return frozenset(names)
-
-def _adm1_family_from_topology(topology: RoleResolvedTopology, *, separator_outlets: frozenset[str]=frozenset()) -> str:
+def _adm1_family_from_topology(topology: RoleResolvedTopology) -> str:
     """Select the matching ADM1 digestion family from the graph's roles + outlets.
 
     Role-driven (NOT name inference), mirroring ``_asm2d_preset_name_from_topology``:
@@ -633,42 +611,29 @@ def _adm1_family_from_topology(topology: RoleResolvedTopology, *, separator_outl
     recuperation/return splitter WITHOUT a thickener selects the EGSB recirculation
     family; otherwise the single-reactor UASB baseline.
 
-    AnMBR and anaerobic-contact BOTH carry the biomass-retaining thickener role plus
-    a recuperation bleed splitter, so they are indistinguishable from the role tags
-    alone. They are discriminated by the solids-separator OUTLET names
-    (``separator_outlets``, gathered via :func:`_adm1_separator_outlet_names`): a
-    ``permeate``/``retentate`` membrane split is AnMBR; an ``overflow``/``underflow``
-    gravity split is anaerobic-contact. When the outlet names carry neither signature
-    (e.g. a bare role-only topology with no separator config), the contact profile is
-    the conservative default — its clarified/recycle outlet names are used and the
-    recycle solve is stiff (``infeasible_structured``) for either family.
+    A biomass-retaining solids separator (``anaerobic_thickener``) is refused by name
+    (``RETAINED_DIGESTER_GRAPH_REFUSAL``): that digester rates as adm1_cstr_retained.
     """
     if topology.has_role(UnitRole.ANAEROBIC_ACIDOGENIC):
         return 'two_stage'
     if topology.has_role(UnitRole.ANAEROBIC_THICKENER):
-        names = {str(name).strip().lower() for name in separator_outlets}
-        if names & _ANMBR_OUTLET_NAMES:
-            return 'anmbr'
-        if names & _CONTACT_OUTLET_NAMES:
-            return 'contact'
-        return 'contact'
+        raise RoleGraphValidationError({'code': 'designed_graph_retained_digester_refused', 'status': 'infeasible_structured', 'message': RETAINED_DIGESTER_GRAPH_REFUSAL, 'nearest_preset': 'adm1_cstr_retained'})
     if topology.has_role(UnitRole.ANAEROBIC_RECUPERATION):
         return 'egsb'
     return 'uasb'
 
-def _adm1_provider_for_topology(topology: RoleResolvedTopology, template_config: Optional[Dict[str, Any]], *, separator_outlets: frozenset[str]=frozenset()) -> Adm1PresetProvider:
+def _adm1_provider_for_topology(topology: RoleResolvedTopology, template_config: Optional[Dict[str, Any]]) -> Adm1PresetProvider:
     """Build the ADM1 default provider for a designed role-tagged anaerobic graph.
 
     The family *profile* (gas/recuperation/solids/acidogenic intent + outlet names)
     is taken from the registered preset whose digestion family the graph's roles
-    (and, for AnMBR-vs-contact, its solids-separator ``separator_outlets``) match;
-    the *config* is the family-correct config class (UASB/EGSB/AnMBR/contact/
-    two-stage) built from the caller's optional overrides. The same
+    match; the *config* is the family-correct config class (UASB/EGSB/two-stage)
+    built from the caller's optional overrides. The same
     ``Adm1PresetProvider`` defaults a template-built topology (canonical names) and
     this from-graph build (project names) to a role-identical bundle — exactly the
     topology-source-agnostic contract the ASM2D path establishes.
     """
-    family = _adm1_family_from_topology(topology, separator_outlets=separator_outlets)
+    family = _adm1_family_from_topology(topology)
     preset_class = _ADM1_PRESET_CLASSES[family]
     config_kwargs = _coerce_config_kwargs(preset_class.config_class, dict(template_config or {}))
     config = preset_class.config_class(**config_kwargs)
@@ -906,10 +871,8 @@ def _adm1_watertap_src_port(unit_type: str, role: Optional[str], stream_role: st
     The anaerobic digester (``AD``) carries TWO outlets — the liquid effluent
     (``liquid_outlet``) and the biogas headspace take-off (``vapor_outlet``) — so
     the gas/biogas stream PortRole selects the vapor outlet and everything else the
-    liquid outlet. The recuperation/return splitter and the biomass-retaining
-    thickener resolve their recycle/clarified vs waste/underflow outlets from the
-    stream PortRole (the recycle families honestly return ``infeasible_structured``
-    from the stiff recycle solve regardless of the exact split outcome).
+    liquid outlet. The EGSB recuperation splitter resolves its recirculation vs
+    forward outlets from the stream PortRole.
     """
     if stream_role in {'gas', 'biogas', 'vapor', 'vapor_outlet'}:
         return 'vapor_outlet'
@@ -920,14 +883,6 @@ def _adm1_watertap_src_port(unit_type: str, role: Optional[str], stream_role: st
             return 'recirculation'
         if stream_role == 'forward':
             return 'forward'
-        return 'recycle' if stream_role in {'return', 'recycle'} else 'waste'
-    if role == UnitRole.ANAEROBIC_THICKENER.value:
-        sr = (stream_role or '').lower()
-        if sr in {'permeate', 'retentate'}:
-            return sr
-        if sr in {'overflow', 'underflow'}:
-            return sr
-        return 'overflow' if sr in {'clarified', 'effluent'} else 'underflow'
     return 'outlet'
 
 def _adm1_watertap_dest_port(dst_unit_type: str, dst_role: Optional[str], src_role: Optional[str], inlet_role: str) -> str:
@@ -935,12 +890,12 @@ def _adm1_watertap_dest_port(dst_unit_type: str, dst_role: Optional[str], src_ro
 
     The recycle-family Mixer blends the fresh feed (``feed_water``) with the
     returned liquid recycle (``recycle``); a returned stream from the recuperation
-    splitter or thickener — or any inlet PortRole marked return/recycle — lands on
+    splitter — or any inlet PortRole marked return/recycle — lands on
     the recycle inlet, everything else on the fresh-feed inlet. Every other
     anaerobic unit (digester, biogas/effluent Product) takes its single ``inlet``.
     """
     if dst_role == UnitRole.MIXER.value or dst_unit_type == 'Mixer':
-        if src_role in {UnitRole.ANAEROBIC_RECUPERATION.value, UnitRole.ANAEROBIC_THICKENER.value} or inlet_role in {'return', 'recycle', 'recirculation'}:
+        if src_role == UnitRole.ANAEROBIC_RECUPERATION.value or inlet_role in {'return', 'recycle', 'recirculation'}:
             return 'recycle'
         return 'feed_water'
     return 'inlet'
@@ -988,24 +943,6 @@ def _compile_designed_biological_plan(seeds: Sequence[SimulationSeed], external_
     provider = _asm2d_provider_for_topology(topology, config)
     return compile_role_graph(graph=graph, provider=provider, topology_source=TOPOLOGY_SOURCE_DESIGNED_GRAPH, seeds=seeds, warnings=warnings)
 
-def _adm1_seed_separator_outlet_names(seeds: Sequence[SimulationSeed]) -> frozenset[str]:
-    """Collect the thickener-role seeds' outlet PortRoles — the AnMBR-vs-contact
-    discriminator read off the RAW seeds (independent of port-mapper normalization).
-
-    An AnMBR membrane seed carries ``permeate``/``retentate`` outlet roles; an
-    anaerobic-contact thickener seed carries ``overflow``/``underflow``. Gathering
-    them from the seeds (not the built graph) lets the family be selected before the
-    graph's ports are mapped.
-    """
-    names: set[str] = set()
-    for seed in seeds:
-        if _seed_structural_role(seed) != UnitRole.ANAEROBIC_THICKENER.value:
-            continue
-        for outlet in seed.stream_topology.outlets:
-            if outlet.role:
-                names.add(str(outlet.role).strip().lower())
-    return frozenset(names)
-
 def _adm1_config_from_seeds(seeds: Sequence[SimulationSeed], external_streams: Optional[Dict[str, Dict[str, Any]]], config_class: type) -> Dict[str, Any]:
     """Build the family config overrides from the ADM1 seed list + external streams.
 
@@ -1014,7 +951,7 @@ def _adm1_config_from_seeds(seeds: Sequence[SimulationSeed], external_streams: O
     ``external_streams`` feed override taking precedence) and the digester geometry
     (the AD seed's liquid/vapor volumes) into the family config so the designed build
     carries PRODUCTION basis instead of falling back to the ADM1 defaults. The result
-    is filtered to the family config-class fields (UASB/EGSB/AnMBR/contact/two-stage
+    is filtered to the family config-class fields (UASB/EGSB/two-stage
     configs differ), so an extra seed field never breaks the dataclass construction.
     """
     cfg: Dict[str, Any] = {}
@@ -1065,9 +1002,8 @@ def _stamp_adm1_unit_configs(graph: Dict[str, Any], *, liquid_property_package: 
     * ``AD`` — liquid + ADM1-vapor property packages.
     * biogas Product (``anaerobic_gas_phase`` role) — the ADM1 vapor package.
     * recycle ``Mixer`` — ``feed_water``/``recycle`` inlets, ``momentum_mixing='none'``.
-    * solids/recuperation ``Separator`` — the resolved outlet names + split basis
-      (component-flow for the biomass-retaining thickener, total-flow for the
-      recuperation/bleed splitter).
+    * recuperation ``Separator`` — the resolved outlet names + the total-flow
+      split basis.
     """
     out_ports_by_unit: Dict[str, List[str]] = {}
     for conn in graph.get('connections', []) or []:
@@ -1094,10 +1030,7 @@ def _stamp_adm1_unit_configs(graph: Dict[str, Any], *, liquid_property_package: 
             outlets = out_ports_by_unit.get(unit.get('unit_id'))
             if outlets and 'outlet_list' not in config:
                 config['outlet_list'] = list(outlets)
-            if role == UnitRole.ANAEROBIC_THICKENER.value:
-                config.setdefault('split_basis', 'componentFlow')
-            else:
-                config.setdefault('split_basis', 'totalFlow')
+            config.setdefault('split_basis', 'totalFlow')
         unit['config'] = config
 
 def _compile_designed_adm1_plan(seeds: Sequence[SimulationSeed], external_streams: Optional[Dict[str, Dict[str, Any]]]) -> WaterTAPSeedBuildPlan:
@@ -1117,15 +1050,14 @@ def _compile_designed_adm1_plan(seeds: Sequence[SimulationSeed], external_stream
     """
     roles = {_seed_unit_id(seed): _seed_structural_role(seed) for seed in seeds}
     role_topology = RoleResolvedTopology.from_unit_specs([{'unit_id': uid, 'unit_type': None, 'role': role} for uid, role in roles.items()])
-    seed_outlets = _adm1_seed_separator_outlet_names(seeds)
-    family = _adm1_family_from_topology(role_topology, separator_outlets=seed_outlets)
+    family = _adm1_family_from_topology(role_topology)
     preset_class = _ADM1_PRESET_CLASSES[family]
     property_package = preset_class.config_class().property_package.name
     template_config = _adm1_config_from_seeds(seeds, external_streams, preset_class.config_class)
     graph = _seed_unit_role_topology(seeds, property_package=property_package, src_port_fn=_adm1_watertap_src_port, dest_port_fn=_adm1_watertap_dest_port)
     _stamp_adm1_unit_configs(graph, liquid_property_package=property_package)
     topology = RoleResolvedTopology.from_unit_specs(graph['units'])
-    provider = _adm1_provider_for_topology(topology, template_config, separator_outlets=_adm1_separator_outlet_names(graph) | seed_outlets)
+    provider = _adm1_provider_for_topology(topology, template_config)
     return compile_role_graph(graph=graph, provider=provider, topology_source=TOPOLOGY_SOURCE_DESIGNED_GRAPH, seeds=seeds, warnings=[])
 
 def build_plan_from_simulation_seeds(simulation_seeds: Sequence[Dict[str, Any]], *, template_hint: str | None=None, external_streams: Optional[Dict[str, Dict[str, Any]]]=None) -> WaterTAPSeedBuildPlan:

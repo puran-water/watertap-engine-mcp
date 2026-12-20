@@ -1241,7 +1241,7 @@ class HygienePipeline:
         Property-aware confirmation of the roles-only
         ``RoleResolver.is_adm1_recycle_family`` classifier: the digestion role set
         + a recycle surface role (recycle mixer / recuperation splitter) AND an
-        ADM1-backed digester block. The EGSB / AnMBR / anaerobic-contact families
+        ADM1-backed digester block. The EGSB / retained-CSTR families
         satisfy this; the UASB and the forward two-stage cascade do not.
         """
         try:
@@ -1254,7 +1254,7 @@ class HygienePipeline:
     def _is_adm1_retained_solids_recycle_family(self) -> bool:
         """Return True for ADM1 recycle trains with a retained-solids separator.
 
-        Contact and AnMBR use thickener/membrane retention plus a finite-SRT bleed;
+        The retained CSTR uses outlet-settler retention plus a sludge-splitter bleed;
         those topologies need additional gas-transfer row conditioning after the
         shared recycle material-balance scaling. EGSB is a hydraulic recycle only
         and regresses if it inherits those gas-row weights.
@@ -1265,7 +1265,7 @@ class HygienePipeline:
             units = self.get_units()
         except Exception:
             return False
-        retained_solids_units = {'Membrane', 'RetentateBleed', 'Thickener', 'SludgeSplitter'}
+        retained_solids_units = {'OutletSettler', 'SludgeSplitter'}
         return any((name in units for name in retained_solids_units))
 
     def _adm1_splitting_rows_rescaled(self) -> bool:
