@@ -202,6 +202,7 @@ class AnaerobicContactDigestionConfig(ADM1DigestionConfig):
         """Return the WAS split that satisfies the finite-SRT hydraulic balance."""
         return _srt_consistent_waste_fraction(feed_flow_m3_per_day=float(self.feed_flow_m3_per_day), volume_liquid_m3=float(self.volume_liquid_m3), target_srt_days=float(self.target_srt_days), soluble_clarified_fraction=float(self.thickener_soluble_overflow_fraction), particulate_clarified_fraction=float(self.thickener_particulate_overflow_fraction), fallback=float(self.waste_fraction))
 RETAINED_SRT_RULE = 'adm1_cstr_retained rates a stated sludge recycle ratio, outlet particulate passage and excess-sludge flow; the SRT is reported (reactor particulate inventory over the particulate that leaves in the effluent and the excess sludge), never set'
+RETAINED_SRT_TARGET_RULE = "adm1_cstr_retained with target_srt_days holds the TOTAL SRT (reactor solids over the effluent's and the excess sludge's) by solving the excess-sludge flow; the recycle ratio and particulate passage are stated (HOUSE-DIGESTER-KERNEL-SRT-HELD-20261220)"
 
 @dataclass
 class RetainedCSTRDigestionConfig(ADM1DigestionConfig):
@@ -226,10 +227,32 @@ class RetainedCSTRDigestionConfig(ADM1DigestionConfig):
     recycle_ratio: Optional[float] = None
     particulate_passage: Optional[float] = None
     waste_flow_m3_per_day: Optional[float] = None
+    target_srt_days: Optional[float] = None
+
+    def _waste_seed(self) -> Optional[float]:
+        """The excess-sludge flow the SRT-held build starts from, consistent with the target: the settler returns the
+        solids, so the sludge splitter wastes w = V / (SRT Q (1 + R)) of the solids passing the digester, and
+        W = w R Q / (1 - w) (the solve then moves it to hold the SRT exactly)."""
+        if self.target_srt_days is None:
+            return None
+        srt, volume = (float(self.target_srt_days), float(self.volume_liquid_m3 or 0.0))
+        q, r = (float(self.feed_flow_m3_per_day), float(self.recycle_ratio or 0.0))
+        if not (srt > 0 and volume > 0 and (r > 0)):
+            raise ValueError(f'adm1_cstr_retained: target_srt_days {self.target_srt_days!r}, the liquid volume and recycle_ratio {self.recycle_ratio!r} are positive for an SRT held')
+        w = min(volume / (srt * q * (1.0 + r)), 0.9)
+        return min(w * r * q / (1.0 - w), 0.5 * q)
+
+    def srt_consistent_waste_fraction(self) -> float:
+        """The sludge splitter's waste split the SRT-held build starts from (the generic SRT closure frees it)."""
+        return self.waste_fraction
 
     def retention_inputs(self) -> Dict[str, float]:
-        """The three stated retention inputs, validated (refused by name when absent, non-finite or out of domain)."""
-        named = {'recycle_ratio': self.recycle_ratio, 'particulate_passage': self.particulate_passage, 'waste_flow_m3_per_day': self.waste_flow_m3_per_day}
+        """The three stated retention inputs, validated (refused by name when absent, non-finite or out of domain).
+        With ``target_srt_days`` the waste flow is not stated: it is the start the SRT closure solves from."""
+        if self.target_srt_days is not None and self.waste_flow_m3_per_day is not None:
+            raise ValueError('adm1_cstr_retained: target_srt_days (the SRT held) and waste_flow_m3_per_day (the SRT rated) are exclusive; state one')
+        waste = self.waste_flow_m3_per_day if self.target_srt_days is None else self._waste_seed()
+        named = {'recycle_ratio': self.recycle_ratio, 'particulate_passage': self.particulate_passage, 'waste_flow_m3_per_day': waste}
         values: Dict[str, float] = {}
         for name, value in named.items():
             try:
@@ -277,7 +300,7 @@ class RetainedCSTRDigestionConfig(ADM1DigestionConfig):
         q, r, w = (float(self.feed_flow_m3_per_day), values['recycle_ratio'], values['waste_flow_m3_per_day'])
         reduced = r == 0 and w == 0
         soluble, particulate = (1.0, 1.0) if reduced else self.solids_clarified_fractions()
-        return {**values, 'reduced_to_adm1_cstr': reduced, 'feed_flow_m3_per_day': q, 'digester_flow_m3_per_day': q * (1.0 + r), 'effluent_flow_m3_per_day': q - w, 'recycle_flow_m3_per_day': r * q, 'settler_soluble_overflow_fraction': soluble, 'settler_particulate_overflow_fraction': particulate, 'waste_split_fraction': None if reduced else self.waste_fraction, 'srt': RETAINED_SRT_RULE}
+        return {**values, 'reduced_to_adm1_cstr': reduced, 'feed_flow_m3_per_day': q, 'digester_flow_m3_per_day': q * (1.0 + r), 'effluent_flow_m3_per_day': q - w, 'recycle_flow_m3_per_day': r * q, 'settler_soluble_overflow_fraction': soluble, 'settler_particulate_overflow_fraction': particulate, 'waste_split_fraction': None if reduced else self.waste_fraction, 'target_srt_days': self.target_srt_days, 'srt': RETAINED_SRT_TARGET_RULE if self.target_srt_days is not None else RETAINED_SRT_RULE}
 
 @dataclass
 class TwoStageDigestionConfig(ADM1DigestionConfig):
@@ -727,15 +750,18 @@ class Adm1PresetProvider(DefaultProvider):
         retained_streams: List[Dict[str, str]] = []
         separator_id = topology.single_id(UnitRole.ANAEROBIC_THICKENER)
         retained_outlet = {'permeate': 'retentate', 'overflow': 'underflow'}.get(str(self.profile.solids_clarified_outlet))
+        effluent_streams: List[Dict[str, str]] = []
         if separator_id is not None and retained_outlet is not None:
             retained_streams.append({'unit': separator_id, 'port': retained_outlet})
+            if self.profile.family == 'cstr_retained':
+                effluent_streams.append({'unit': separator_id, 'port': str(self.profile.solids_clarified_outlet)})
         max_solids = float(getattr(self.config, 'retained_solids_max_kg_m3', 25.0))
         components = list(ADM1_RETAINED_SOLIDS_COMPONENTS)
         waste_seed = float(getattr(self.config, 'waste_fraction', 0.2))
         srt_seed = getattr(self.config, 'srt_consistent_waste_fraction', None)
         if callable(srt_seed):
             waste_seed = float(srt_seed())
-        return [{'type': 'srt', 'name': f'{self.profile.family}_finite_srt_inert_purge', 'target_days': float(target_days), 'reactor_units': reactor_units, 'biomass_components': components, 'waste_unit': waste_unit, 'waste_port': self.profile.recycle_waste_outlet, 'waste_split_seed': waste_seed, 'inventory_scale_kg': float(self.config.volume_liquid_m3) * max_solids, 'retained_streams': retained_streams, 'retained_component_caps_kg_m3': {component: max_solids for component in components}}]
+        return [{'type': 'srt', 'name': f'{self.profile.family}_finite_srt_inert_purge', 'target_days': float(target_days), 'reactor_units': reactor_units, 'biomass_components': components, 'waste_unit': waste_unit, 'waste_port': self.profile.recycle_waste_outlet, 'waste_split_seed': waste_seed, 'inventory_scale_kg': float(self.config.volume_liquid_m3) * max_solids, 'retained_streams': retained_streams, 'effluent_streams': effluent_streams, 'retained_component_caps_kg_m3': {component: max_solids for component in components}}]
 
     def _scaling_factors(self, topology: RoleResolvedTopology) -> List[Dict[str, Any]]:
         """Return reactor-volume scaling hints.

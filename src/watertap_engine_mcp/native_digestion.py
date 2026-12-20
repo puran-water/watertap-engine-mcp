@@ -58,6 +58,8 @@ SINGLE_CSTR_TEMPLATES = frozenset({'adm1_uasb', 'adm1_cstr'})
 KERNEL_TEMPLATES = frozenset({'adm1_cstr', 'adm1_cstr_retained'})
 RETAINED_TEMPLATE = 'adm1_cstr_retained'
 RETENTION_KEYS = ('recycle_ratio', 'particulate_passage', 'waste_flow_m3_per_day')
+RETENTION_HELD_KEYS = ('recycle_ratio', 'particulate_passage', 'target_srt_days')
+RETAINED_SRT_SIMILARITY_START_RULE = "an SRT-held retained digester starts from adm1_cstr's answer at HRT = SRT (V' = SRT x Q), its solubles copied and its particulates scaled by V' / V (the same SRT carries the same solubles), then one warm solve at the stated passage with the SRT closure active"
 NATIVE_TEMPLATES = SINGLE_CSTR_TEMPLATES | KERNEL_TEMPLATES
 
 def _retained_ids():
@@ -164,7 +166,7 @@ def warm_structure(*, engine_template_name: str, feed_components, sulfur_iron: b
     retained digester's stated retention)."""
     structure = {'schema': WARM_STATE_SCHEMA, 'engine_template_name': str(engine_template_name), 'variant': {'sulfur_iron': bool(sulfur_iron), 'organic_sulfur': bool(organic_sulfur), 'microaeration': bool(microaeration)}, 'feed_components': sorted(feed_components), 'volume_liquid_m3': float(volume_liquid_m3), 'volume_vapor_m3': float(volume_vapor_m3), 'headspace_wetted_area_m2': None if headspace_wetted_area_m2 is None else float(headspace_wetted_area_m2)}
     if retention is not None:
-        structure['retention'] = {k: float(retention[k]) for k in RETENTION_KEYS}
+        structure['retention'] = {k: float(retention[k]) for k in sorted(retention)}
     return structure
 
 def warm_landing_accepted(landed: Dict[str, Any], warm_start: Dict[str, Any] | None) -> bool:
@@ -248,6 +250,7 @@ RETAINED_ION_FLOW_RULE = "the kernel's carried Na/Ca/SO4 are molar flows over th
 RETAINED_PASSAGE_STEPS_PER_DECADE = 4
 RETAINED_WARM_OPTION_SETS = (('STAGED_WARM_OPTIONS', STAGED_WARM_OPTIONS), ('continuation', {'bound_push': 1e-08, 'mu_init': 1e-06, 'warm_start_init_point': 'yes', 'max_iter': 500}))
 RETAINED_PASSAGE_MAX_HALVINGS = 6
+RETAINED_HELD_OPTION_SETS = (('barrier', {'bound_push': 1e-08, 'mu_init': 0.0001, 'max_iter': 3000}), ('adaptive', {'bound_push': 1e-08, 'mu_strategy': 'adaptive', 'max_iter': 3000}))
 RETAINED_BRANCH_CROSSING_RULE = "[CODE] native_digestion.RETAINED_BRANCH_CROSSING_RULE: a passage walk that loses the methanogenic branch records where (held to, lost at, the last healthy state's limiting factors), lands the root at the lost passage from an acidified seed and walks the rest of the passage on it; the sour-root exclusion runs again at the stated passage; a sour answer is refused unless the node's inhibited steady state is ruled admitted"
 RETAINED_CROSSING_SEEDS = ((5.0, 0.5), (15.0, 0.25))
 RETAINED_CROSSING_OPTION_SETS = RETAINED_WARM_OPTION_SETS + (('cold', {'max_iter': 3000}),)
@@ -292,7 +295,12 @@ def _set_state(state, values: Dict[str, Any], *, flow_m3_s: float | None=None) -
         if j in state.conc_mass_comp and (not state.conc_mass_comp[j].fixed):
             state.conc_mass_comp[j].set_value(c, skip_validation=True)
 
-def seed_retained_from_cstr(units, retention: Dict[str, float], flow_m3_d: float, pyo) -> Dict[str, Any]:
+def _held_waste_seed_m3_d(retention: Dict[str, float], flow_m3_d: float, volume_liquid_m3: float) -> float:
+    """The excess sludge an SRT-held retained digester starts from (templates.adm1.RetainedCSTRDigestionConfig)."""
+    from watertap_engine_mcp.templates.adm1 import RetainedCSTRDigestionConfig
+    return float(RetainedCSTRDigestionConfig(feed_flow_m3_per_day=float(flow_m3_d), volume_liquid_m3=float(volume_liquid_m3), recycle_ratio=float(retention['recycle_ratio']), particulate_passage=float(retention['particulate_passage']), target_srt_days=float(retention['target_srt_days']))._waste_seed())
+
+def seed_retained_from_cstr(units, retention: Dict[str, float], flow_m3_d: float, pyo, *, particulate_scale: float | None=None, volume_liquid_m3: float | None=None) -> Dict[str, Any]:
     """RETAINED_START_RULE's seed, after the adm1_cstr answer's values are copied by name onto the retained flowsheet:
     every particulate overflow split set to the soluble one (p = 1, the splits stay FIXED; the caller walks them to the
     stated passage) and every new stream's state set from the digester's solved contents and the stated hydraulics.
@@ -301,12 +309,20 @@ def seed_retained_from_cstr(units, retention: Dict[str, float], flow_m3_d: float
     feed, mixer, digester = (units[ids.feed], units[ids.mixer], units[ids.digester])
     settler, splitter = (units[ids.settler], units[ids.sludge])
     q = float(flow_m3_d) / 86400.0
-    r, w = (float(retention['recycle_ratio']), float(retention['waste_flow_m3_per_day']) / 86400.0)
+    held = particulate_scale is not None
+    r = float(retention['recycle_ratio'])
+    w = (_held_waste_seed_m3_d(retention, flow_m3_d, volume_liquid_m3) if held else float(retention['waste_flow_m3_per_day'])) / 86400.0
     split = settler.split_fraction
     soluble = float(pyo.value(split[0, 'overflow', 'H2O']))
     stated = {j: float(pyo.value(split[0, 'overflow', j])) for j in settler.config.property_package.component_list if j.startswith('X_')}
-    for j in stated:
-        split[0, 'overflow', j].set_value(soluble)
+    if held:
+        out = digester.liquid_phase.properties_out[0].conc_mass_comp
+        for j in stated:
+            if j in out and out[j].value is not None:
+                out[j].set_value(float(out[j].value) * float(particulate_scale), skip_validation=True)
+    else:
+        for j in stated:
+            split[0, 'overflow', j].set_value(soluble)
     contents = _state_values(digester.liquid_phase.properties_out[0], pyo)
     fed = _state_values(feed.properties[0], pyo)
     mixed = {**contents, 'conc': {j: (fed['conc'][j] + r * contents['conc'][j]) / (1.0 + r) for j in contents['conc']}, 'cations': (fed['cations'] + r * contents['cations']) / (1.0 + r), 'anions': (fed['anions'] + r * contents['anions']) / (1.0 + r), 'temperature': (fed['temperature'] + r * contents['temperature']) / (1.0 + r)}
@@ -317,16 +333,55 @@ def seed_retained_from_cstr(units, retention: Dict[str, float], flow_m3_d: float
     _set_state(digester.liquid_phase.properties_in[0], mixed, flow_m3_s=q_dig)
     digester.liquid_phase.properties_out[0].flow_vol.set_value(q_dig, skip_validation=True)
     _set_state(settler.mixed_state[0], contents, flow_m3_s=q_dig)
-    _set_state(settler.overflow_state[0], contents, flow_m3_s=q - w)
-    _set_state(settler.underflow_state[0], contents, flow_m3_s=r * q + w)
-    _set_state(splitter.mixed_state[0], contents, flow_m3_s=r * q + w)
-    _set_state(splitter.waste_state[0], contents, flow_m3_s=w)
-    _set_state(splitter.recycle_state[0], contents, flow_m3_s=r * q)
-    _set_state(units[ids.effluent].properties[0], contents, flow_m3_s=q - w)
-    _set_state(units[ids.waste].properties[0], contents, flow_m3_s=w)
+    clear, thick = (contents, contents)
+    if held:
+        q_over, q_under = (q - w, r * q + w)
+        clear = {**contents, 'conc': {j: c * (stated[j] / max(soluble, 1e-30) if j in stated else 1.0) for j, c in contents['conc'].items()}}
+        thick = {**contents, 'conc': {j: (q_dig * c - q_over * clear['conc'][j]) / q_under if j in stated else c for j, c in contents['conc'].items()}}
+    if held:
+        mixed = {**contents, 'conc': {j: (fed['conc'][j] + r * thick['conc'][j]) / (1.0 + r) for j in contents['conc']}}
+        _set_state(mixer.recycle_state[0], thick, flow_m3_s=r * q)
+        _set_state(mixer.mixed_state[0], mixed, flow_m3_s=q_dig)
+        _set_state(digester.liquid_phase.properties_in[0], mixed, flow_m3_s=q_dig)
+    _set_state(settler.overflow_state[0], clear, flow_m3_s=q - w)
+    _set_state(settler.underflow_state[0], thick, flow_m3_s=r * q + w)
+    _set_state(splitter.mixed_state[0], thick, flow_m3_s=r * q + w)
+    _set_state(splitter.waste_state[0], thick, flow_m3_s=w)
+    _set_state(splitter.recycle_state[0], thick, flow_m3_s=r * q)
+    _set_state(units[ids.effluent].properties[0], clear, flow_m3_s=q - w)
+    _set_state(units[ids.waste].properties[0], thick, flow_m3_s=w)
+    if held:
+        hrt = getattr(digester, 'hydraulic_retention_time', None)
+        if hrt is not None and (not hrt[0].fixed) and volume_liquid_m3:
+            hrt[0].set_value(float(volume_liquid_m3) / q_dig, skip_validation=True)
+        frac = splitter.split_fraction
+        if not frac[0, 'waste'].fixed:
+            frac[0, 'waste'].set_value(w / (r * q + w), skip_validation=True)
+        if not frac[0, 'recycle'].fixed:
+            frac[0, 'recycle'].set_value(r * q / (r * q + w), skip_validation=True)
     return {'stated_particulate_splits': stated, 'soluble_split': soluble}
 
-def _retained_from_cstr(pipeline, model, units, values, retention, flow_m3_d, pyo) -> tuple:
+def _srt_closure(model):
+    """The retained flowsheet's SRT closure (``utils.model_builder._add_srt_constraint``), the one active constraint
+    named ``*_finite_srt*``."""
+    import pyomo.environ as pyo
+    found = [c for c in model.component_objects(pyo.Constraint, active=True, descend_into=True) if 'finite_srt' in c.local_name]
+    if len(found) != 1:
+        raise NativeDigestionRefusal(f'an SRT-held retained digester needs one SRT closure; the model has {len(found)}')
+    return found[0]
+
+def _evidence_at_volumes(evidence: Dict[str, Any], liquid_m3: float, vapor_m3: float) -> Dict[str, Any]:
+    """The rating evidence with the digester's bound liquid and vapour volumes rebound to a stepping stone's basin
+    (RETAINED_SRT_SIMILARITY_START_RULE); every other binding unchanged."""
+    bindings = dict(evidence.get('seed_bindings') or {})
+    outputs = {k: dict(v) if isinstance(v, dict) else v for k, v in (evidence.get('sizing_outputs') or {}).items()}
+    for field, key in bindings.items():
+        target = liquid_m3 if 'volume_liquid' in field else vapor_m3 if 'volume_vapor' in field else None
+        if target is not None and isinstance(outputs.get(key), dict):
+            outputs[key]['value'] = float(target)
+    return {**evidence, 'sizing_outputs': outputs}
+
+def _retained_from_cstr(pipeline, model, units, values, retention, flow_m3_d, pyo, *, particulate_scale: float | None=None, volume_liquid_m3: float | None=None) -> tuple:
     """RETAINED_START_RULE on a freshly built retained flowsheet: the pipeline's DOF check and scaling, the adm1_cstr
     answer's values copied by name, the new streams seeded (``seed_retained_from_cstr``, p = 1), ONE warm solve
     (``STAGED_WARM_OPTIONS``) and the same post-solve diagnostics; ``(ok, message, seed)``."""
@@ -336,19 +391,32 @@ def _retained_from_cstr(pipeline, model, units, values, retention, flow_m3_d, py
         if not getattr(result, 'success', False):
             return (False, f'retained start: {step.__name__} failed: {getattr(result, 'message', '')}', None)
     copied = _copy_shared_values(values, model)
-    seed = seed_retained_from_cstr(units, retention, flow_m3_d, pyo)
+    seed = seed_retained_from_cstr(units, retention, flow_m3_d, pyo, particulate_scale=particulate_scale, volume_liquid_m3=volume_liquid_m3)
     saved = _snapshot(model)
-    tried = []
-    for label, options in RETAINED_WARM_OPTION_SETS:
+    tried, condition = ([], None)
+    closure, waste = (_srt_closure(model), units[_retained_ids().sludge].split_fraction[0, 'waste']) if particulate_scale is not None else (None, None)
+    for label, options in RETAINED_WARM_OPTION_SETS + (RETAINED_HELD_OPTION_SETS if closure is not None else ()):
         _restore(saved)
+        if closure is not None:
+            closure.deactivate()
+            waste.fix()
+            rated = _solve(get_solver(options=dict(options)), model)
+            closure.activate()
+            waste.unfix()
+            tried.append(f'{label} (excess sludge held): {rated}')
+            if rated != 'optimal':
+                _restore(saved)
+                closure.activate()
         condition = _solve(get_solver(options=dict(options)), model)
         tried.append(f'{label}: {condition}')
         if condition == 'optimal':
             break
-    start = f'retained start at passage 1 ({copied} values from the adm1_cstr answer; {'; '.join(tried)})'
+    where = 'passage 1' if particulate_scale is None else f'the stated passage, particulates x {particulate_scale:.4g} (RETAINED_SRT_SIMILARITY_START_RULE)'
+    start = f'retained start at {where} ({copied} values from the adm1_cstr answer; {'; '.join(tried)})'
     if condition != 'optimal':
         return (False, start, seed)
     result = pipeline.run_post_solve_diagnostics()
+    seed['post_solve'] = result
     return (bool(getattr(result, 'success', False)), f'{start}: {getattr(result, 'message', '')}', seed)
 
 def final_equation_residual(model) -> Dict[str, Any]:
@@ -1012,9 +1080,8 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
     if retained != (retention is not None):
         raise NativeDigestionRefusal(f'{engine_template_name}: ' + ('the low-rate digester rates its stated retention (recycle_ratio, particulate_passage, waste_flow_m3_per_day per train); none was sent' if retained else "a retention is the adm1_cstr_retained preset's only"))
     if retained:
-        unknown = set(retention) - set(RETENTION_KEYS)
-        if unknown or any((k not in retention for k in RETENTION_KEYS)):
-            raise NativeDigestionRefusal(f'retention states exactly {list(RETENTION_KEYS)}; got {sorted(retention)}')
+        if set(retention) not in (set(RETENTION_KEYS), set(RETENTION_HELD_KEYS)):
+            raise NativeDigestionRefusal(f'retention states exactly {list(RETENTION_KEYS)} (the SRT rated) or {list(RETENTION_HELD_KEYS)} (the SRT held); got {sorted(retention)}')
         if (continuation or {}).get('step_down') is not None:
             raise StepDownRefusal("a step-down start is the completely mixed digester's; adm1_cstr_retained starts from adm1_cstr's answer (RETAINED_START_RULE)")
     feed_hydrolysis = _feed_hydrolysis(hydrolysis_rates_d, engine_template_name)
@@ -1136,6 +1203,8 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
     net_excess = max(cations + full['S_K'] / 39.1 + 2 * full['S_Mg'] / 24.3 - anions, 0.0)
     attempts: List[Dict[str, Any]] = []
     retained_seed: Dict[str, Any] = {}
+    held_srt = retained and 'target_srt_days' in retention
+    retained_scale = None
     through = 1.0 + float(retention['recycle_ratio']) if retained else 1.0
 
     def start(buffer_share, *, sulfur_iron_build=None, warm_from=None, lam=None, warm_values=None, retained_from=None):
@@ -1152,7 +1221,7 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
         cat0, an0, na0, ca0, so40 = lumps_at(lam_at, buffer)
         sfe_build = engine_template_name in KERNEL_TEMPLATES and bool(sigma_steps) if sulfur_iron_build is None else bool(sulfur_iron_build)
         feed0 = scaled(lam_at) if sfe_build else {k: v for k, v in scaled(lam_at).items() if k not in SFE_STATES and k not in ORGANIC_SULFUR_STATES}
-        targets = {'feed_conc_kg_m3': feed0, 'feed_cations_kmol_m3': cat0, **({'sulfur_iron': True} if sfe_build else {}), **({'organic_sulfur': True} if sfe_build and organic_fed else {}), 'feed_anions_kmol_m3': an0, 'digester_volume_liquid_m3': float(volume_liquid_m3), 'digester_volume_vapor_m3': float(volume_vapor_m3), 'feed_temperature_K': float(temperature_k), 'feed_flow_m3_per_day': float(flow_m3_d), **({k: retention[k] for k in RETENTION_KEYS} if retained else {}), **{k: evidence[k] for k in ('sizing_reference', 'seed_bindings', 'sizing_outputs')}}
+        targets = {'feed_conc_kg_m3': feed0, 'feed_cations_kmol_m3': cat0, **({'sulfur_iron': True} if sfe_build else {}), **({'organic_sulfur': True} if sfe_build and organic_fed else {}), 'feed_anions_kmol_m3': an0, 'digester_volume_liquid_m3': float(volume_liquid_m3), 'digester_volume_vapor_m3': float(volume_vapor_m3), 'feed_temperature_K': float(temperature_k), 'feed_flow_m3_per_day': float(flow_m3_d), **(dict(retention) if retained else {}), **{k: evidence[k] for k in ('sizing_reference', 'seed_bindings', 'sizing_outputs')}}
         oxidant_build = sfe_build and oxidant_state is not None
         if oxidant_build:
             targets.update({'oxidant_inlet': dict(oxidant_inlet), WETTED_AREA_FIELD: float(headspace_wetted_area_m2)})
@@ -1189,8 +1258,8 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
         pipeline = HygienePipeline(model, PipelineConfig(solver='ipopt', solver_options=options, max_wall_time_s=int(budget_seconds), allow_near_feasible_asm2d=False), units=units, session=session)
         warm_map = None
         if retained_from is not None:
-            ok, message, seed = _retained_from_cstr(pipeline, model, units, retained_from, retention, flow_m3_d, pyo)
-            retained_seed.update(seed or {})
+            ok, message, seed = _retained_from_cstr(pipeline, model, units, retained_from, retention, flow_m3_d, pyo, particulate_scale=retained_scale, volume_liquid_m3=float(volume_liquid_m3))
+            retained_seed.update({k: v for k, v in (seed or {}).items() if k != 'post_solve'})
             stage = 'retained_from_adm1_cstr_answer'
         elif warm_values is not None:
             mapped, warm_map = map_warm_values(model, warm_values, sfe_family(digester.config.reaction_package))
@@ -1568,8 +1637,15 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
         from that answer at passage 1, and the passage is walked to the stated one; (route, sulfur_path)."""
         nonlocal path
         t0 = time.monotonic()
-        stepping = {**evidence, 'seed_bindings': {k: v for k, v in (evidence.get('seed_bindings') or {}).items() if k not in RETENTION_KEYS}}
+        stepping = {**evidence, 'seed_bindings': {k: v for k, v in (evidence.get('seed_bindings') or {}).items() if k not in RETENTION_KEYS + RETENTION_HELD_KEYS}}
         ask = {**call, 'engine_template_name': 'adm1_cstr', 'retention': None, 'warm_start': None, 'evidence': stepping}
+        nonlocal retained_scale
+        if held_srt:
+            similar = float(retention['target_srt_days']) * float(flow_m3_d)
+            retained_scale = similar / float(volume_liquid_m3)
+            vapor = float(volume_vapor_m3) * retained_scale
+            ask.update(volume_liquid_m3=similar, volume_vapor_m3=vapor, evidence=_evidence_at_volumes(stepping, similar, vapor))
+            retained_start['similarity_start'] = {'rule': RETAINED_SRT_SIMILARITY_START_RULE, 'stepping_stone_volume_m3': similar, 'particulate_scale': retained_scale}
         if continuation is not None:
             cstr = solve_digester(**ask)
             retained_start['stepping_stone_start'] = 'the stated continuation'
@@ -1598,8 +1674,11 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
         bind(built)
         reseed_invaders(1.0)
         exclude_sour_root(1.0)
-        path = [{**branch(1.0), 'route': 'retained flowsheet at passage 1 from the adm1_cstr answer', 'passage': 1.0}]
-        walk_passage()
+        if held_srt:
+            path = [{**branch(1.0), 'route': 'retained flowsheet with the SRT held from the adm1_cstr answer at HRT = SRT', 'passage': float(retention['particulate_passage'])}]
+        else:
+            path = [{**branch(1.0), 'route': 'retained flowsheet at passage 1 from the adm1_cstr answer', 'passage': 1.0}]
+            walk_passage()
         if held:
             withdraw_held()
         return ('retained_from_adm1_cstr', [])
@@ -1903,7 +1982,8 @@ def _retention_report(builder, units, report, retention, flow_m3_d, volume_liqui
     volume_share = effluent['flow_m3_d'] / q_out
     shares = _particulate_share_gate({j: effluent['flow_m3_d'] * c for j, c in effluent['conc_kg_m3'].items()}, {j: q_out * c for j, c in leaving['conc_kg_m3'].items()})
     srt = retained_srt_report(volume_liquid_m3=float(volume_liquid_m3), reactor_kg_m3=report['reactor_liquid']['conc_kg_m3'], effluent_flow_m3_d=effluent['flow_m3_d'], effluent_kg_m3=effluent['conc_kg_m3'], waste_flow_m3_d=waste['flow_m3_d'], waste_kg_m3=waste['conc_kg_m3'])
-    return {'rule': RETAINED_SRT_RULE, 'stated': {k: float(retention[k]) for k in RETENTION_KEYS}, 'feed_flow_m3_d': float(flow_m3_d), 'recycle_flow_m3_d': recycled, 'effluent': effluent, 'waste': waste, 'leaving': leaving, 'effluent_volume_share': volume_share, 'effluent_particulate_share': shares[len(shares) // 2] if shares else volume_share, 'srt': srt}
+    from watertap_engine_mcp.templates.adm1 import RETAINED_SRT_TARGET_RULE
+    return {'rule': RETAINED_SRT_TARGET_RULE if 'target_srt_days' in retention else RETAINED_SRT_RULE, 'stated': {k: float(retention[k]) for k in sorted(retention)}, 'feed_flow_m3_d': float(flow_m3_d), 'recycle_flow_m3_d': recycled, 'effluent': effluent, 'waste': waste, 'leaving': leaving, 'effluent_volume_share': volume_share, 'effluent_particulate_share': shares[len(shares) // 2] if shares else volume_share, 'srt': srt}
 
 def _oxidant_view(digester, pyo) -> Dict[str, Any]:
     """What a micro-aeration reader compares between the zero-dose reference and the dosed answer (one solved state)."""

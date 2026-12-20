@@ -3593,8 +3593,9 @@ def _universal_template_config(*, engine_template_name: str, basis: Any, fractio
                 stated = (design_targets or {}).get(field)
                 if stated is not None:
                     config[field] = stated
-            if (design_targets or {}).get('target_srt_days') is not None:
-                raise RatingGeometryError("adm1_cstr_retained: target_srt_days is not a design target; the low-rate digester's SRT is reported from its stated recycle, passage and excess-sludge flow (RETAINED_SRT_RULE)")
+            srt = _universal_geometry_input(design_targets, 'target_srt_days')
+            if srt is not None:
+                config['target_srt_days'] = srt
         if engine_template_name == 'adm1_two_stage':
             acid_volume_liquid = _universal_geometry_input(design_targets, 'acid_volume_liquid_m3', 'acidogenic_volume_liquid_m3', 'acid_reactor_volume_m3')
             if acid_volume_liquid is not None:
@@ -6048,6 +6049,52 @@ def _adm1_effluent_payload(builder: Any, time: float=0.0) -> Dict[str, Any]:
     if thermal_duties:
         payload['thermal_duties'] = thermal_duties
     return payload
+_RETENTION_FIELDS = ('recycle_ratio', 'particulate_passage', 'waste_flow_m3_per_day', 'target_srt_days')
+
+def _retained_srt_similarity_start(*, session, design_targets, plant_flow_kld, solver, budget):
+    """RETAINED_SRT_SIMILARITY_START_RULE: (builder, pipeline, result, record) of the warm-started retained solve, or
+    None with the record of why not (the caller then runs the cold pipeline)."""
+    import watertap_engine_mcp.native_digestion as nd
+    import pyomo.environ as pyo
+    from watertap_engine_mcp.solver.pipeline import HygienePipeline, PipelineConfig
+    from watertap_engine_mcp.utils.model_builder import ModelBuilder
+    srt = float(_universal_geometry_input(design_targets, 'target_srt_days'))
+    flow = float(plant_flow_kld or design_targets.get('feed_flow_m3_per_day'))
+    volume = float(_universal_geometry_input(design_targets, 'volume_liquid_m3', 'digester_volume_liquid_m3'))
+    vapor = float(_universal_geometry_input(design_targets, 'volume_vapor_m3', 'digester_volume_vapor_m3'))
+    similar = srt * flow
+    scale = similar / volume
+    record = {'rule': 'watertap_engine_mcp.native_digestion.RETAINED_SRT_SIMILARITY_START_RULE', 'stepping_stone_volume_m3': similar, 'particulate_scale': scale}
+    stone = {k: v for k, v in design_targets.items() if _universal_geometry_input({k: 1}, *_RETENTION_FIELDS) is None}
+    for field, value in (('volume_liquid_m3', similar), ('volume_vapor_m3', vapor * scale)):
+        for key in (field, 'digester_' + field):
+            if key in stone:
+                stone[key] = value
+    stone['seed_bindings'] = {k: v for k, v in (stone.get('seed_bindings') or {}).items() if _universal_geometry_input({k: 1}, *_RETENTION_FIELDS) is None}
+    stone.update(nd._evidence_at_volumes(stone, similar, vapor * scale))
+    options = session.config.runtime_metadata.get('solver_options')
+    config = PipelineConfig(solver=solver or 'ipopt', solver_options=options if isinstance(options, dict) else {}, max_wall_time_s=budget, allow_near_feasible_asm2d=False)
+    stone_id = f'{session.config.session_id}-srt-similarity-stone'
+    created = apply_template('adm1_cstr', session_id=stone_id, template_config=_universal_template_config(engine_template_name='adm1_cstr', basis=None, fractionation=None, design_targets=stone), name='adm1_cstr:stone')
+    if 'error' in created:
+        return (None, {**record, 'refused': f'stepping stone: {created['error']}'[:600]})
+    stone_session = session_manager.load(stone_id)
+    stone_builder = ModelBuilder(stone_session)
+    stone_model = stone_builder.build()
+    solved = HygienePipeline(stone_model, config, units=stone_builder.get_units(), session=stone_session).run_all()
+    if not getattr(solved, 'success', False):
+        return (None, {**record, 'refused': f'stepping stone did not solve: {solved.message}'[:600]})
+    values = {var.name: var.value for var in stone_model.component_data_objects(pyo.Var, descend_into=True) if not var.fixed and var.value is not None}
+    builder = ModelBuilder(session)
+    model = builder.build()
+    units = builder.get_units()
+    pipeline = HygienePipeline(model, config, units=units, session=session)
+    retention = {k: float(_universal_geometry_input(design_targets, k)) for k in ('recycle_ratio', 'particulate_passage', 'target_srt_days')}
+    ok, message, seed = nd._retained_from_cstr(pipeline, model, units, values, retention, flow, pyo, particulate_scale=scale, volume_liquid_m3=volume)
+    record['message'] = message[:600]
+    if not ok:
+        return (None, record)
+    return ((builder, pipeline, seed['post_solve']), record)
 
 def _solve_built_adm1_session(*, session_id: str, template_label: str, requested_topology_template: str, plant_flow_kld: float, objective_spec: str, design_targets: Dict[str, Any], solver: Optional[str], convergence_budget_seconds: int, project_ref: str, plant_slug: str, workflow_run_id: Optional[str], started: float, topology_source: Optional[str]=None, mineral_chemistry_case: Optional[Dict[str, Any]]=None) -> 'SolveResult':
     """Solve an ALREADY-BUILT mADM1 digester session + classify the basin.
@@ -6079,11 +6126,19 @@ def _solve_built_adm1_session(*, session_id: str, template_label: str, requested
     try:
         from watertap_engine_mcp.utils.model_builder import ModelBuilder
         from watertap_engine_mcp.solver.pipeline import HygienePipeline, PipelineConfig
-        builder = ModelBuilder(session)
-        model = builder.build()
-        solver_options = session.config.runtime_metadata.get('solver_options')
-        pipeline = HygienePipeline(model, PipelineConfig(solver=solver or 'ipopt', solver_options=solver_options if isinstance(solver_options, dict) else {}, max_wall_time_s=budget, allow_near_feasible_asm2d=False), units=builder.get_units(), session=session)
-        result = pipeline.run_all()
+        warm, similarity = (None, None)
+        if template_label == 'adm1_cstr_retained' and _universal_geometry_input(design_targets, 'target_srt_days') is not None:
+            warm, similarity = _retained_srt_similarity_start(session=session, design_targets=design_targets, plant_flow_kld=plant_flow_kld, solver=solver, budget=budget)
+            session.config.runtime_metadata['retained_srt_similarity_start'] = similarity
+        if warm is not None:
+            builder, pipeline, result = warm
+            model = pipeline._model
+        else:
+            builder = ModelBuilder(session)
+            model = builder.build()
+            solver_options = session.config.runtime_metadata.get('solver_options')
+            pipeline = HygienePipeline(model, PipelineConfig(solver=solver or 'ipopt', solver_options=solver_options if isinstance(solver_options, dict) else {}, max_wall_time_s=budget, allow_near_feasible_asm2d=False), units=builder.get_units(), session=session)
+            result = pipeline.run_all()
     except Exception as exc:
         report = _universal_infeasibility_report(model_family='adm1', solver_status='build_error', termination_condition='adm1_pipeline_error', message=f'ADM1 digester build/solve failed: {exc}', remediation=['Confirm the WaterTAP/IDAES environment and an HSL-grade IPOPT linear solver (ma27) are available for the stiff digester solve.'], diagnostic_basis={'error': str(exc), 'session_id': session_id})
         error_diagnostics: Dict[str, Any] = {'session_id': session_id, 'error': str(exc)}
@@ -6094,7 +6149,7 @@ def _solve_built_adm1_session(*, session_id: str, template_label: str, requested
     flowsheet_svg = _session_flowsheet_svg(session)
     from watertap_engine_mcp.chemistry.capability import shared_mineral_chemistry_capability
     chemistry_capability = shared_mineral_chemistry_capability()
-    base_diagnostics: Dict[str, Any] = {'session_id': session_id, 'analysis_mode': session.config.runtime_metadata.get('analysis_mode'), 'sizing_reference': (session.config.runtime_metadata.get('rating_geometry') or {}).get('sizing_reference'), 'geometry_identity': (result.details or {}).get('geometry_identity'), 'template': template_label, 'engine_template_name': template_label, 'family': 'adm1', 'objective_spec': objective_spec, 'digester_state': digester_state, 'adm1_guild_invasion': getattr(pipeline, '_adm1_guild_invasion', None), 'credibility': credibility, 'hydraulic_retention_time_days': design_parameters.get('hydraulic_retention_time_days'), 'digester_volume_liquid_m3': design_parameters.get('digester_volume_liquid_m3'), 'headspace_pressure_design_Pa': design_parameters.get('headspace_pressure_design_Pa'), 'pipeline_message': result.message, 'shared_mineral_chemistry': chemistry_capability}
+    base_diagnostics: Dict[str, Any] = {'session_id': session_id, 'analysis_mode': session.config.runtime_metadata.get('analysis_mode'), 'sizing_reference': (session.config.runtime_metadata.get('rating_geometry') or {}).get('sizing_reference'), 'geometry_identity': (result.details or {}).get('geometry_identity'), **({'retained_srt_similarity_start': session.config.runtime_metadata['retained_srt_similarity_start']} if session.config.runtime_metadata.get('retained_srt_similarity_start') else {}), 'template': template_label, 'engine_template_name': template_label, 'family': 'adm1', 'objective_spec': objective_spec, 'digester_state': digester_state, 'adm1_guild_invasion': getattr(pipeline, '_adm1_guild_invasion', None), 'credibility': credibility, 'hydraulic_retention_time_days': design_parameters.get('hydraulic_retention_time_days'), 'digester_volume_liquid_m3': design_parameters.get('digester_volume_liquid_m3'), 'headspace_pressure_design_Pa': design_parameters.get('headspace_pressure_design_Pa'), 'pipeline_message': result.message, 'shared_mineral_chemistry': chemistry_capability}
     if topology_source is not None:
         base_diagnostics['topology_source'] = topology_source
     warnings: List[str] = []

@@ -1751,10 +1751,18 @@ class ModelBuilder:
         if waste_actuator.fixed:
             waste_actuator.unfix()
         waste_concentration = sum((self._port_concentration(waste_port, component) for component in components))
+        leaving = waste_flow * waste_concentration
+        for stream in constraint_spec.get('effluent_streams') or []:
+            outlet_unit = self._units.get(stream.get('unit'))
+            outlet_port = getattr(outlet_unit, str(stream.get('port')), None) if outlet_unit is not None else None
+            outlet_flow = self._indexed_component(getattr(outlet_port, 'flow_vol', None), 0, 0.0) if outlet_port is not None else None
+            if outlet_flow is None:
+                raise ModelBuildError(f'SRT effluent stream {stream!r} has no flow_vol[0]')
+            leaving = leaving + outlet_flow * sum((self._port_concentration(outlet_port, c) for c in components))
         target_seconds = float(target_days) * 24 * 3600 * pyunits.s
         inventory_scale_kg = max(float(constraint_spec.get('inventory_scale_kg') or nominal_inventory_scale_kg or 1.0), 1.0)
         inventory_scale = inventory_scale_kg * pyunits.kg
-        setattr(self._flowsheet, name, Constraint(expr=inventory / inventory_scale == target_seconds * waste_flow * waste_concentration / inventory_scale))
+        setattr(self._flowsheet, name, Constraint(expr=inventory / inventory_scale == target_seconds * leaving / inventory_scale))
 
     def _record_srt_target_spec(self, constraint_name: str, constraint_spec: Dict[str, Any], *, build_seed: Optional[float]) -> None:
         """Expose SRT target metadata to initialization and diagnostics."""

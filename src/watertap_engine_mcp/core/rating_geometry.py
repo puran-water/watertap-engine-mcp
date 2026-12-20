@@ -103,9 +103,17 @@ def template_geometry(template_name, config):
             raise RatingGeometryError(f"{name}: stage (b) supplies headspace_wetted_area_m2 [m2] but no oxidant_inlet is stated; the wetted area is the micro-aeration variant's geometry and would be dropped.")
         if name == 'adm1_cstr_retained':
             need('particulate_passage', 'fraction')
-            for field, unit in (('recycle_ratio', 'ratio'), ('waste_flow_m3_per_day', 'm3/d')):
+            held = config.get('target_srt_days') is not None
+            if held:
+                if config.get('waste_flow_m3_per_day') is not None:
+                    raise RatingGeometryError(f'{name}: target_srt_days [d] (held) and waste_flow_m3_per_day [m3/d] (rated) are exclusive; stage (b) states one')
+                need('target_srt_days', 'd')
+            for field, unit in (('recycle_ratio', 'ratio'),) + (() if held else (('waste_flow_m3_per_day', 'm3/d'),)):
                 values[field] = (require_nonnegative(config.get(field), field, unit, f'{name} (OutletSettler/SludgeSplitter: low-rate retention)'), unit)
-            if (values['recycle_ratio'][0] == 0) != (values['waste_flow_m3_per_day'][0] == 0):
+            if held:
+                if values['recycle_ratio'][0] <= 0:
+                    raise RatingGeometryError(f'{name}: an SRT held needs a sludge recycle (recycle_ratio > 0)')
+            elif (values['recycle_ratio'][0] == 0) != (values['waste_flow_m3_per_day'][0] == 0):
                 raise RatingGeometryError(f'{name}: recycle_ratio [ratio] and waste_flow_m3_per_day [m3/d] are zero only together (the template reduced to adm1_cstr); stage (b) states both')
         else:
             carried = sorted((field for field in RETAINED_RETENTION_FIELDS if field in (config.get('seed_bindings') or {}) or config.get(field) is not None))
@@ -242,6 +250,10 @@ def _bind_retention(inputs, session_spec):
     split W / (R Q + W). The reduced template (R = W = 0) compiles no settler or splitter, and must not.
     """
     q = float((session_spec.get('design_parameters') or {}).get('feed_flow_m3_per_day') or 0.0)
+    held = 'waste_flow_m3_per_day' not in inputs
+    if held:
+        start = ((session_spec.get('design_parameters') or {}).get('retention') or {}).get('waste_flow_m3_per_day')
+        inputs = {**inputs, 'waste_flow_m3_per_day': float(start or 0.0)}
     r, p, w = (float(inputs[k]) for k in ('recycle_ratio', 'particulate_passage', 'waste_flow_m3_per_day'))
     roles = {u['unit_id']: getattr(u.get('role'), 'value', u.get('role', '')) for u in session_spec['units']}
     settlers = [uid for uid, role in roles.items() if role == 'anaerobic_thickener']
@@ -268,6 +280,10 @@ def _bind_retention(inputs, session_spec):
     if expected or not any((row['source_field'] == 'particulate_passage' for row in rows)):
         raise RatingGeometryError(f'{settlers[0]} (Separator): the compiled settler fixes no solvent or no particulate overflow split; the stage (b) retention was dropped')
     waste = [fix for fix in session_spec.get('dof_fixes', []) if fix['unit_id'] == splitters[0] and fix['var_name'] == 'split_fraction[0,waste]']
+    if held:
+        if waste:
+            raise RatingGeometryError(f'{splitters[0]} (Separator): an SRT held leaves the waste split to the SRT closure; the compiled template fixes it')
+        return rows
     want = w / (r * q + w)
     if len(waste) != 1 or not math.isclose(float(waste[0]['value']), want, rel_tol=1e-12, abs_tol=1e-15):
         raise RatingGeometryError(f'{splitters[0]} (Separator): the compiled waste split {[f['value'] for f in waste]} differs from stage (b) waste_flow_m3_per_day / (recycle_ratio x feed + waste) = {want}')
@@ -321,9 +337,10 @@ def bind_native_geometry(contract, session_spec):
     if 'target_srt_days' in inputs:
         rows.append(_bind_srt_target(inputs['target_srt_days'], session_spec))
         consumed.add('target_srt_days')
-    if set(RETAINED_RETENTION_FIELDS) <= set(inputs):
+    held_fields = ('recycle_ratio', 'particulate_passage')
+    if set(RETAINED_RETENTION_FIELDS) <= set(inputs) or ('target_srt_days' in inputs and set(held_fields) <= set(inputs)):
         rows.extend(_bind_retention(inputs, session_spec))
-        consumed.update(RETAINED_RETENTION_FIELDS)
+        consumed.update((field for field in RETAINED_RETENTION_FIELDS if field in inputs))
     if not rows:
         raise RatingGeometryError('Rating compiled no fixed geometry from stage (b)')
     missing = set(inputs) - consumed
