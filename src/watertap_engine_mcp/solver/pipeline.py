@@ -308,6 +308,31 @@ class HygienePipeline:
             return (None, None)
         return self._reseed_adm1_branch(options, initial_point_optimal=False)
 
+    def _hold_adm1_ion_pairs(self) -> List[Any]:
+        """Hold the ion pairs at zero for the pre-solve where the chemistry starts without them; returns those blocks."""
+        if not self._is_adm1_biological_model():
+            return []
+        paired = [reaction for unit in self.get_units().values() if hasattr(unit, 'liquid_phase') and hasattr(unit, 'vapor_phase') for reaction in unit.liquid_phase.reactions.values() if hasattr(reaction, 'conc_mol_pair') and reaction.starts_without_ion_pairs()]
+        for reaction in paired:
+            reaction.hold_ion_pairs_at_zero()
+        return paired
+
+    def _solve_adm1_without_ion_pairs(self, paired: List[Any], options: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Warm-start the paired chemistry from the converged flowsheet without pairs.
+
+        Initial values only: the main solve that follows carries every pair, and a pre-solve that does not converge
+        leaves the point it was given.
+        """
+        if not paired:
+            return None
+        from pyomo.environ import Var, value
+        before = [(v, value(v, exception=False)) for v in self._model.component_data_objects(Var) if not v.fixed]
+        result = self._solve_current_model(options)
+        if not result.get('success'):
+            for v, number in before:
+                v.set_value(number, skip_validation=True)
+        return {key: result.get(key) for key in ('success', 'termination_condition', 'iterations')}
+
     def _adm1_activity_reactor(self):
         """The activity restart is limited to a single nonrecycle Davies AD."""
         if not self._is_adm1_biological_model() or self._is_adm1_recycle_family():
@@ -2013,7 +2038,13 @@ class HygienePipeline:
             if self._is_asm2d_multistage_recycle_topology():
                 asm2d_multistage_preconvergence = self._preconverge_asm2d_recycle_hydraulics(seed_states=True, force_biomass=True)
                 asm2d_fixed_recycle_continuation = self._run_fixed_recycle_ratio_continuation(options)
-            adm1_continuation = self._run_adm1_egsb_recirculation_continuation(options)
+            adm1_paired = self._hold_adm1_ion_pairs()
+            try:
+                adm1_continuation = self._run_adm1_egsb_recirculation_continuation(options)
+                adm1_ion_pair_prestage = self._solve_adm1_without_ion_pairs(adm1_paired, options)
+            finally:
+                for reaction in adm1_paired:
+                    reaction.release_ion_pairs()
             asm2d_carbon_no3_warm_start = self._run_asm2d_carbon_no3_forward_warm_start(options)
             asm2d_square_prestage = self._run_asm2d_free_recycle_square_prestage(options)
             solver = self._configured_solver(options)
@@ -2046,7 +2077,7 @@ class HygienePipeline:
                 self._model.solutions.load_from(results)
                 adm1_plain_polish = self._polish_plain_adm1_solution(options)
                 adm1_guild_invasion = adm1_cascade_recovery or self._select_adm1_viable_branch(options)
-                return self._transition(PipelineState.SOLVING, True, 'Solve completed successfully', details={'solver_status': status, 'solver': self._config.solver, 'termination_condition': termination, 'solve_time': _wallclock_seconds(results.solver), 'iterations': getattr(results.solver, 'iterations', None), 'solver_options': options, 'objective_actions': square_objective_actions, 'loaded_nonoptimal_solution': False, 'asm2d_multistage_preconvergence': asm2d_multistage_preconvergence, 'asm2d_fixed_recycle_continuation': asm2d_fixed_recycle_continuation, 'adm1_recirculation_continuation': adm1_continuation, 'adm1_plain_ipopt_polish': adm1_plain_polish, 'adm1_guild_invasion': adm1_guild_invasion, 'adm1_cascade_recovery': adm1_cascade_recovery, 'adm1_activity_recovery': adm1_activity_recovery, 'asm2d_carbon_no3_forward_warm_start': asm2d_carbon_no3_warm_start, 'asm2d_free_recycle_square_prestage': asm2d_square_prestage})
+                return self._transition(PipelineState.SOLVING, True, 'Solve completed successfully', details={'solver_status': status, 'solver': self._config.solver, 'termination_condition': termination, 'solve_time': _wallclock_seconds(results.solver), 'iterations': getattr(results.solver, 'iterations', None), 'solver_options': options, 'objective_actions': square_objective_actions, 'loaded_nonoptimal_solution': False, 'asm2d_multistage_preconvergence': asm2d_multistage_preconvergence, 'asm2d_fixed_recycle_continuation': asm2d_fixed_recycle_continuation, 'adm1_recirculation_continuation': adm1_continuation, 'adm1_ion_pair_prestage': adm1_ion_pair_prestage, 'adm1_plain_ipopt_polish': adm1_plain_polish, 'adm1_guild_invasion': adm1_guild_invasion, 'adm1_cascade_recovery': adm1_cascade_recovery, 'adm1_activity_recovery': adm1_activity_recovery, 'asm2d_carbon_no3_forward_warm_start': asm2d_carbon_no3_warm_start, 'asm2d_free_recycle_square_prestage': asm2d_square_prestage})
             near_feasible = self._near_feasible_asm2d_details(termination) if self._config.allow_near_feasible_asm2d else None
             if near_feasible is not None:
                 near_feasible['solver'] = self._config.solver
@@ -2057,7 +2088,7 @@ class HygienePipeline:
                 return self._transition(PipelineState.SOLVING, True, 'Solve accepted: ASM2D equations satisfy near-feasible residual tolerance', details=near_feasible, warnings=[f'{self._config.solver} termination was {termination}; accepted because residuals are below proposal tolerance'])
             infeasibility_report = build_solver_infeasibility_report(self._model, {'solver_status': status, 'solver': self._config.solver, 'termination_condition': termination, 'message': f'Solve failed: {termination}'})
             ph_guard = self._adm1_ph_target_healthy_basin_guard()
-            details = {'solver_status': status, 'termination_condition': termination, 'convergence_status': 'solver_infeasible_with_diagnostic', 'solver_options': options, 'objective_actions': square_objective_actions, 'loaded_nonoptimal_solution': loaded_nonoptimal, 'asm2d_multistage_preconvergence': asm2d_multistage_preconvergence, 'asm2d_fixed_recycle_continuation': asm2d_fixed_recycle_continuation, 'adm1_recirculation_continuation': adm1_continuation, 'adm1_cascade_recovery': adm1_cascade_recovery, 'adm1_activity_recovery': adm1_activity_recovery, 'asm2d_carbon_no3_forward_warm_start': asm2d_carbon_no3_warm_start, 'asm2d_free_recycle_square_prestage': asm2d_square_prestage, 'solver_infeasibility_report': infeasibility_report.model_dump(mode='python')}
+            details = {'solver_status': status, 'termination_condition': termination, 'convergence_status': 'solver_infeasible_with_diagnostic', 'solver_options': options, 'objective_actions': square_objective_actions, 'loaded_nonoptimal_solution': loaded_nonoptimal, 'asm2d_multistage_preconvergence': asm2d_multistage_preconvergence, 'asm2d_fixed_recycle_continuation': asm2d_fixed_recycle_continuation, 'adm1_recirculation_continuation': adm1_continuation, 'adm1_ion_pair_prestage': adm1_ion_pair_prestage, 'adm1_cascade_recovery': adm1_cascade_recovery, 'adm1_activity_recovery': adm1_activity_recovery, 'asm2d_carbon_no3_forward_warm_start': asm2d_carbon_no3_warm_start, 'asm2d_free_recycle_square_prestage': asm2d_square_prestage, 'solver_infeasibility_report': infeasibility_report.model_dump(mode='python')}
             warnings = []
             if ph_guard is not None:
                 details['convergence_status'] = 'adm1_ph_target_outside_healthy_basin'

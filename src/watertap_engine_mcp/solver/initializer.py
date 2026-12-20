@@ -1203,6 +1203,9 @@ class FlowsheetInitializer:
             self._seed_adm1_digester(unit, acidogenic=is_acidogenic)
             seeded_units.add(unit_id)
         suspended_heat_balance = self._suspend_adm1_external_heat_balance(unit)
+        paired_reactions = [rxn for rxn in unit.liquid_phase.reactions.values() if hasattr(rxn, 'conc_mol_pair') and rxn.starts_without_ion_pairs()]
+        for rxn in paired_reactions:
+            rxn.hold_ion_pairs_at_zero()
         terminal_check = 'passed'
         terminal_error: Optional[str] = None
         try:
@@ -1216,6 +1219,8 @@ class FlowsheetInitializer:
             terminal_check = 'near_feasible'
             terminal_error = str(exc)
         finally:
+            for rxn in paired_reactions:
+                rxn.release_ion_pairs()
             for datum in fixed_inlet:
                 try:
                     datum.unfix()
