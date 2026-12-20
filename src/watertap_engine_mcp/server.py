@@ -47,6 +47,15 @@ for action in _registered_actions:
         mcp.tool(name=action.id, description=action.summary)(wrapper)
     else:
         mcp.tool(name=action.id, description=action.summary, output_schema=output_schema)(wrapper)
+try:
+    from puran_mcp_support.engineering.unit_checks import register
+    from puran_mcp_support.engineering.unit_checks.process import CHECKS
+except ModuleNotFoundError as exc:
+    if 'unit_checks' not in (exc.name or ''):
+        raise
+    CHECKS = ()
+else:
+    register(mcp, CHECKS)
 register_resources(mcp)
 register_prompts(mcp)
 

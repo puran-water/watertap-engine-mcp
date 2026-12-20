@@ -6213,6 +6213,16 @@ def _solve_adm1_flowsheet(*, topology_template: str, plant_flow_kld: float, infl
         return _universal_empty_result(status='infeasible_structured', solve_seconds=time.monotonic() - started, diagnostics=created, report=report)
     return _solve_built_adm1_session(session_id=session_id, template_label=normalized, requested_topology_template=topology_template, plant_flow_kld=plant_flow_kld, objective_spec=objective_spec, design_targets=design_targets, solver=solver, convergence_budget_seconds=convergence_budget_seconds, project_ref=project_ref, plant_slug=plant_slug, workflow_run_id=workflow_run_id, started=started, topology_source=None, mineral_chemistry_case=normalized_chemistry_case)
 
+def solve_struvite_conditioning(feed: Dict[str, float], target_p_kg_m3: float, mg_dose_kg_m3: float, temperature_k: float, ammonia_n_loss_kg_m3: float, max_co2_kg_m3: float, max_naoh_kg_m3: float, dose_anion_equivalents_per_mg: float=2.0) -> Dict[str, Any]:
+    """Solve the CO2 removal or the NaOH dose that reaches a dissolved P target by struvite equilibrium.
+
+    ``feed`` holds S_IC, S_IN, S_IP, S_Mg, S_K (kg/m3 as C, N, P, Mg, K), S_ac, S_pro, S_bu, S_va (kg COD/m3) and the
+    ``cations`` and ``anions`` lumps (kmol/m3). ``mg_dose_kg_m3`` is elemental Mg. The two demands are alternatives, at
+    equilibrium only: check gas transfer and kinetics separately.
+    """
+    from watertap_engine_mcp.units.struvite_conditioning import conditioning_demands
+    return conditioning_demands(feed, target_p_kg_m3=target_p_kg_m3, mg_dose=mg_dose_kg_m3, temperature_k=temperature_k, ammonia_n_loss_kg_m3=ammonia_n_loss_kg_m3, max_co2_kg_m3=max_co2_kg_m3, max_naoh_kg_m3=max_naoh_kg_m3, dose_anion_equivalents_per_mg=dose_anion_equivalents_per_mg)
+
 def screen_madm1_fe_s_p_steady_state(inlet_mol_m3: Dict[str, float], fecl3_fe_mol_m3_d: Optional[float]=None, commercial_product: Optional[Dict[str, Any]]=None, product_dose: Optional[Dict[str, Any]]=None, plant_flow_m3_d: Optional[float]=None, hydraulic_residence_time_d: float=1.0, solids_retention_time_d: float=30.0, temperature_c: float=25.0, phase_parameters: Optional[Dict[str, Dict[str, float]]]=None, redox_parameters: Optional[Dict[str, Dict[str, float]]]=None, oxidation_parameters: Optional[Dict[str, Dict[str, float]]]=None, aging_parameters: Optional[Dict[str, Dict[str, float]]]=None, surface_parameters: Optional[Dict[str, Dict[str, float]]]=None, ligand_parameters: Optional[Dict[str, float]]=None, activity_coefficients: Optional[Dict[str, float]]=None, solvent_water_activity: float=1.0, continuation_path: Optional[List[float]]=None, target_orthophosphate_p_mg_l: Optional[float]=None) -> Dict[str, Any]:
     """Run the uncommissioned shared mADM1 Fe-S-P fixed-dose steady screen.
 

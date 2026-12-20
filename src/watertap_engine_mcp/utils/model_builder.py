@@ -12,7 +12,7 @@ import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 from watertap_engine_mcp.core.session import FlowsheetSession, UnitInstance, Connection
-from watertap_engine_mcp.core.unit_registry import UNITS, AutoFixSpec, UnitProfile, UnitSpec, compile_engineering_inputs, effective_engineering_inputs, resolve_engineering_input, unit_supports_costing_package, normalize_profile_package_config, resolve_unit_support
+from watertap_engine_mcp.core.unit_registry import EVAPORATOR_MAX_TEMPERATURE_K, UNITS, AutoFixSpec, UnitProfile, UnitSpec, compile_engineering_inputs, effective_engineering_inputs, resolve_engineering_input, unit_supports_costing_package, normalize_profile_package_config, resolve_unit_support
 from watertap_engine_mcp.core.property_registry import PROPERTY_PACKAGES, REACTION_PACKAGE_VARIANTS, PropertyPackageType, build_property_package, default_ad_vapor_package, is_asm2d_property_package_type
 from watertap_engine_mcp.core.translator_registry import TRANSLATORS, TranslatorSpec, get_translator
 from watertap_engine_mcp.core.fix_units import FixUnitConversionRefused, to_native
@@ -20,6 +20,15 @@ from watertap_engine_mcp.core.fix_units import FixUnitConversionRefused, to_nati
 class ModelBuildError(Exception):
     """Error during model building."""
     pass
+
+def _apply_evaporator_temperature_limit(unit_id: str, block: Any) -> None:
+    """Catch a fixed brine conflict with eq_vapor_temperature before initialization."""
+    vapor = block.properties_vapor[0].temperature
+    if vapor.ub is None or vapor.ub > EVAPORATOR_MAX_TEMPERATURE_K:
+        vapor.setub(EVAPORATOR_MAX_TEMPERATURE_K)
+    brine = block.properties_brine[0].temperature
+    if brine.fixed and brine.value is not None and (brine.value > vapor.ub):
+        raise ModelBuildError(f'Evaporator {unit_id} outlet_brine_temperature {brine.value:g} K exceeds the engine vapor limit of {vapor.ub:g} K. WaterTAP requires equal brine and vapor temperatures.')
 ERR_TARGET_INCOMPATIBLE = 'TARGET_PACKAGE_INCOMPATIBLE'
 
 class TargetCompatibilityError(ModelBuildError):
@@ -257,12 +266,7 @@ class ModelBuilder:
             if unit_block is None:
                 continue
             if unit_inst.unit_type == 'Evaporator':
-                try:
-                    vapor_temperature = unit_block.properties_vapor[0].temperature
-                    if vapor_temperature.ub is None or vapor_temperature.ub > 348.15:
-                        vapor_temperature.setub(348.15)
-                except Exception:
-                    pass
+                _apply_evaporator_temperature_limit(unit_id, unit_block)
             if unit_inst.unit_type == 'Compressor':
                 try:
                     outlet_temperature = unit_block.control_volume.properties_out[0].temperature
