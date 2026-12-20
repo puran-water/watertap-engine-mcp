@@ -2404,8 +2404,13 @@ class ModelBuilder:
             raise ModelBuildError('alkalinity_target constraint requires target_unit')
         target_port = self._unit_port(str(target_unit), target_port_name)
         target_expr = self._port_alkalinity(target_port, constraint_spec.get('alkalinity_component'))
+        param_units = None
+        if getattr(target_port, 'alkalinity', None) is not None:
+            from pyomo.environ import units as pyunits
+            param_units = pyunits.mol / pyunits.m ** 3
+            target_expr = pyunits.convert(target_expr, to_units=param_units)
         param_name = self._process_component_name('process_param', f'alkalinity_target_{raw_name}')
-        setattr(self._flowsheet, param_name, Param(initialize=target_value, mutable=True))
+        setattr(self._flowsheet, param_name, Param(initialize=target_value, mutable=True, units=param_units))
         target_param = getattr(self._flowsheet, param_name)
         setattr(self._flowsheet, constraint_name, Constraint(expr=target_expr >= target_param if is_minimum_target else target_expr == target_param))
         seed_spec: Dict[str, Any] = {'dose_unit': dose_unit_id, 'target_unit': str(target_unit), 'target_port': target_port_name, 'target_mol_per_m3': float(target_value), 'dose_lower': dose_lower, 'dose_upper': dose_upper, 'constraint_name': constraint_name, 'constraint_kind': 'min' if is_minimum_target else 'exact'}

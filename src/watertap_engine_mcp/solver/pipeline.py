@@ -553,7 +553,13 @@ class HygienePipeline:
         free_vars = self._free_recycle_ratio_vars()
         if not free_vars:
             return None
+        from idaes.core.util.model_statistics import degrees_of_freedom
+        open_ratios = min(degrees_of_freedom(self._model), len(free_vars))
+        if open_ratios <= 0:
+            return None
+        free_vars = sorted(free_vars, key=lambda var: 'mlr' not in str(var).lower())[:open_ratios]
         from pyomo.environ import Objective, value
+        settled_start = self._settle_asm2d_train()
         pinned = []
         for var in free_vars:
             val = value(var, exception=False)
@@ -593,7 +599,36 @@ class HygienePipeline:
                 objective.activate()
             for var in pinned:
                 var.unfix()
-        return {'pinned_ratios': len(pinned), 'termination_condition': termination, 'loaded_solution': loaded}
+        return {'pinned_ratios': len(pinned), 'termination_condition': termination, 'loaded_solution': loaded, 'settled_start': settled_start}
+
+    def _settle_asm2d_train(self) -> Optional[Dict[str, Any]]:
+        """Start an MBR train from the steady state it settles to (solver.asm2d_settled_start); None without one."""
+        units = self.get_units()
+        target = self._model.find_component('fs.process_constraint_target_srt')
+        metadata = getattr(getattr(self._session, 'config', None), 'runtime_metadata', None) or {}
+        srt_days = (metadata.get('design_parameters') or {}).get('target_srt_days')
+        if target is None or not target.active or (not srt_days):
+            return None
+        if self._roles.single_unit(R.MBR_SEPARATOR, units) is None or self._asm2d_has_fixed_recycle_target():
+            return None
+        from watertap_engine_mcp.solver.asm2d_settled_start import settle_and_load
+        mlr = [var for var in self._free_recycle_ratio_vars() if 'mlr' in str(var).lower()]
+        return settle_and_load(self._model, self._roles, units, srt_days=float(srt_days), mlr_ratio=self._nominal_recycle_ratio_value(mlr[0]) if mlr else 0.0)
+
+    def _hold_settled_internal_recycle(self, prestage: Optional[Dict[str, Any]]) -> List[Any]:
+        """Hold the internal recycle for the main solve where the pre-solve closed on the settled state.
+
+        The only objective there keeps the ratios at their nominal values and the settled state has the internal
+        recycle at its nominal already, so freeing it offers IPOPT nothing but a way off the solution.
+        """
+        if not prestage or not prestage.get('loaded_solution'):
+            return []
+        if not (prestage.get('settled_start') or {}).get('applied'):
+            return []
+        held = [var for var in self._free_recycle_ratio_vars() if 'mlr' in str(var).lower()]
+        for var in held:
+            var.fix()
+        return held
 
     def _base_solver_options(self) -> Dict[str, Any]:
         """Return default options for the configured solver."""
@@ -1595,8 +1630,12 @@ class HygienePipeline:
         """Pin remaining free recycle ratios to robust endpoint starts."""
         if not self._asm2d_has_fixed_recycle_target():
             return []
+        from idaes.core.util.model_statistics import degrees_of_freedom
+        candidates = list(self._free_recycle_ratio_vars())
+        if not candidates or degrees_of_freedom(self._model) < len(candidates):
+            return []
         actions: List[str] = []
-        for ratio_var in self._free_recycle_ratio_vars():
+        for ratio_var in candidates:
             name = str(ratio_var).lower()
             lower = float(ratio_var.lb) if ratio_var.lb is not None else 0.0
             upper = float(ratio_var.ub) if ratio_var.ub is not None else lower + 1.0
@@ -2048,6 +2087,9 @@ class HygienePipeline:
             asm2d_carbon_no3_warm_start = self._run_asm2d_carbon_no3_forward_warm_start(options)
             asm2d_square_prestage = self._run_asm2d_free_recycle_square_prestage(options)
             solver = self._configured_solver(options)
+            held_ratios = self._hold_settled_internal_recycle(asm2d_square_prestage)
+            settled_start = (asm2d_square_prestage or {}).get('settled_start') or {}
+            exceeded = [f"The steady state this train settles to needs {item['variable']} = {item['value']:.4g}, {item['side']} the model's limit of {item['limit']:.4g}" for item in settled_start.get('limits_exceeded') or []]
             old_stdout = sys.stdout
             old_stderr = sys.stderr
             try:
@@ -2058,6 +2100,8 @@ class HygienePipeline:
             finally:
                 sys.stdout = old_stdout
                 sys.stderr = old_stderr
+                for ratio in held_ratios:
+                    ratio.unfix()
             status = str(results.solver.status)
             termination = str(results.solver.termination_condition)
             adm1_cascade_recovery = None
@@ -2078,7 +2122,7 @@ class HygienePipeline:
                 adm1_plain_polish = self._polish_plain_adm1_solution(options)
                 adm1_guild_invasion = adm1_cascade_recovery or self._select_adm1_viable_branch(options)
                 return self._transition(PipelineState.SOLVING, True, 'Solve completed successfully', details={'solver_status': status, 'solver': self._config.solver, 'termination_condition': termination, 'solve_time': _wallclock_seconds(results.solver), 'iterations': getattr(results.solver, 'iterations', None), 'solver_options': options, 'objective_actions': square_objective_actions, 'loaded_nonoptimal_solution': False, 'asm2d_multistage_preconvergence': asm2d_multistage_preconvergence, 'asm2d_fixed_recycle_continuation': asm2d_fixed_recycle_continuation, 'adm1_recirculation_continuation': adm1_continuation, 'adm1_ion_pair_prestage': adm1_ion_pair_prestage, 'adm1_plain_ipopt_polish': adm1_plain_polish, 'adm1_guild_invasion': adm1_guild_invasion, 'adm1_cascade_recovery': adm1_cascade_recovery, 'adm1_activity_recovery': adm1_activity_recovery, 'asm2d_carbon_no3_forward_warm_start': asm2d_carbon_no3_warm_start, 'asm2d_free_recycle_square_prestage': asm2d_square_prestage})
-            near_feasible = self._near_feasible_asm2d_details(termination) if self._config.allow_near_feasible_asm2d else None
+            near_feasible = self._near_feasible_asm2d_details(termination) if self._config.allow_near_feasible_asm2d and (not exceeded) else None
             if near_feasible is not None:
                 near_feasible['solver'] = self._config.solver
                 near_feasible['loaded_nonoptimal_solution'] = loaded_nonoptimal
@@ -2087,9 +2131,11 @@ class HygienePipeline:
                 near_feasible['asm2d_free_recycle_square_prestage'] = asm2d_square_prestage
                 return self._transition(PipelineState.SOLVING, True, 'Solve accepted: ASM2D equations satisfy near-feasible residual tolerance', details=near_feasible, warnings=[f'{self._config.solver} termination was {termination}; accepted because residuals are below proposal tolerance'])
             infeasibility_report = build_solver_infeasibility_report(self._model, {'solver_status': status, 'solver': self._config.solver, 'termination_condition': termination, 'message': f'Solve failed: {termination}'})
+            if exceeded:
+                infeasibility_report = infeasibility_report.model_copy(update={'most_likely_cause': '; '.join(exceeded)})
             ph_guard = self._adm1_ph_target_healthy_basin_guard()
             details = {'solver_status': status, 'termination_condition': termination, 'convergence_status': 'solver_infeasible_with_diagnostic', 'solver_options': options, 'objective_actions': square_objective_actions, 'loaded_nonoptimal_solution': loaded_nonoptimal, 'asm2d_multistage_preconvergence': asm2d_multistage_preconvergence, 'asm2d_fixed_recycle_continuation': asm2d_fixed_recycle_continuation, 'adm1_recirculation_continuation': adm1_continuation, 'adm1_ion_pair_prestage': adm1_ion_pair_prestage, 'adm1_cascade_recovery': adm1_cascade_recovery, 'adm1_activity_recovery': adm1_activity_recovery, 'asm2d_carbon_no3_forward_warm_start': asm2d_carbon_no3_warm_start, 'asm2d_free_recycle_square_prestage': asm2d_square_prestage, 'solver_infeasibility_report': infeasibility_report.model_dump(mode='python')}
-            warnings = []
+            warnings = list(exceeded)
             if ph_guard is not None:
                 details['convergence_status'] = 'adm1_ph_target_outside_healthy_basin'
                 details['adm1_ph_target_guard'] = ph_guard

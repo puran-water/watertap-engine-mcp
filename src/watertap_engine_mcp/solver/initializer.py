@@ -1725,6 +1725,16 @@ class FlowsheetInitializer:
             return var
         return None
 
+    @staticmethod
+    def _seed_two_way_split(splitter, first: str, second: str, fraction: float) -> None:
+        """Respect specified splits even when the recycle guess disagrees."""
+        left = splitter.split_fraction[0, first]
+        right = splitter.split_fraction[0, second]
+        if not left.fixed:
+            left.set_value(1.0 - right.value if right.fixed else fraction, skip_validation=True)
+        if not right.fixed:
+            right.set_value(1.0 - left.value, skip_validation=True)
+
     def _seed_asm2d_recycle_ratio_split_guesses(self, units: Dict[str, Any]) -> None:
         """Translate bounded RAS/MLR ratio guesses into splitter initial values."""
         ras_ratio = self._asm2d_recycle_ratio_value('ras_recycle_ratio')
@@ -1735,8 +1745,7 @@ class FlowsheetInitializer:
                 internal_fraction = max(0.0001, min(0.999, mlr_ratio / total_mixed_ratio))
                 splitter = self._rsingle(units, R.INTERNAL_RECYCLE_SPLITTER)
                 try:
-                    splitter.split_fraction[0, 'internal_recycle'].set_value(internal_fraction, skip_validation=True)
-                    splitter.split_fraction[0, 'forward'].set_value(1.0 - internal_fraction, skip_validation=True)
+                    self._seed_two_way_split(splitter, 'internal_recycle', 'forward', internal_fraction)
                 except Exception:
                     pass
         if ras_ratio is not None and self._rhas(units, R.SLUDGE_SPLITTER):
@@ -1757,8 +1766,7 @@ class FlowsheetInitializer:
             retentate_feed_ratio = retentate_per_pass * (1.0 + max(ras_ratio, 0.0))
             recycle_fraction = max(0.0001, min(0.999, ras_ratio / max(retentate_feed_ratio, 1e-06)))
             try:
-                splitter.split_fraction[0, 'recycle'].set_value(recycle_fraction, skip_validation=True)
-                splitter.split_fraction[0, 'waste'].set_value(1.0 - recycle_fraction, skip_validation=True)
+                self._seed_two_way_split(splitter, 'recycle', 'waste', recycle_fraction)
             except Exception:
                 pass
 
@@ -2158,7 +2166,7 @@ class FlowsheetInitializer:
         feed_flow = self._asm2d_scalar_value(getattr(feed_outlet, 'flow_vol', None), 0, 0.0, default=350.0 / 86400.0)
         temperature = self._asm2d_scalar_value(getattr(feed_outlet, 'temperature', None), 0, 0.0, default=298.15)
         pressure = self._asm2d_scalar_value(getattr(feed_outlet, 'pressure', None), 0, 0.0, default=101325.0)
-        alkalinity = self._asm2d_scalar_value(getattr(feed_outlet, 'alkalinity', None), 0, 0.0, default=7.0)
+        alkalinity = self._asm2d_scalar_value(getattr(feed_outlet, 'alkalinity', None), 0, 0.0, default=0.007)
         if self._rhas(units, R.INTERNAL_RECYCLE_SPLITTER):
             internal_recycle = self._asm2d_split_value(self._rsingle(units, R.INTERNAL_RECYCLE_SPLITTER), 'internal_recycle', default=0.6)
         else:

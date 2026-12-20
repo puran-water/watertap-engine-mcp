@@ -429,6 +429,8 @@ class Asm2dPresetProvider(DefaultProvider):
         ras_pressure = topology.single_id(UnitRole.RAS_PRESSURE)
         direct_modified_mbr_do = _uses_modified_asm2d(config) and include_mbr and config.combined_mbr_recycle and (config.target_do_mg_l is not None)
         fixes = [*([{'unit_id': anoxic, 'var_name': 'volume[0]', 'value': config.anoxic_volume_m3}] if family['include_anoxic'] else []), {'unit_id': aerobic, 'var_name': 'volume[0]', 'value': config.aerobic_volume_m3}, {'unit_id': ras_pressure, 'var_name': 'outlet.pressure[0]', 'value': config.feed_pressure_Pa}]
+        if include_mbr and (not config.combined_mbr_recycle) and (config.ras_recycle_ratio is None):
+            fixes.append({'unit_id': topology.single_id(UnitRole.MIXER), 'var_name': 'outlet.pressure[0]', 'value': config.feed_pressure_Pa})
         if not direct_modified_mbr_do:
             fixes.append({'unit_id': aerobic, 'var_name': 'KLa', 'value': config.aerobic_kla_per_hr})
         if has_mlr_recycle:
@@ -458,7 +460,7 @@ class Asm2dPresetProvider(DefaultProvider):
         config = self.config
         state_args: Dict[str, Any] = {'flow_vol': {0: config.feed_flow_m3_per_day / 86400}, 'temperature': {0: config.feed_temperature_K}, 'pressure': {0: config.feed_pressure_Pa}, 'conc_mass_comp': _feed_conc_for_property_package(config)}
         if not _uses_modified_asm2d(config):
-            state_args['alkalinity'] = {0: config.alkalinity_mol_per_m3}
+            state_args['alkalinity'] = {0: config.alkalinity_mol_per_m3 / 1000.0}
         return {topology.single_id(UnitRole.FEED): {'state_args': state_args}}
 
     def _recycle_ratio_declarations(self, family: Dict[str, bool]) -> Dict[str, Dict[str, Any]]:
