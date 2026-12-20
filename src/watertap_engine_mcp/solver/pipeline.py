@@ -9,6 +9,7 @@ COMPLETED <-- OPTIMIZATION_SOLVE <-- POST_SOLVE_DIAGNOSTICS <-----------------+
                    | (if still fails)
                 FAILED
 """
+import math
 import os
 import sys
 from dataclasses import asdict, dataclass, field
@@ -23,6 +24,17 @@ from .initializer import FlowsheetInitializer
 from .recovery import RecoveryExecutor
 from .scaler import ADM1_SPLITTING_ROW_FAMILIES, ScalingTools
 _IPOPT_LINEAR_SOLVER_CACHE: Optional[str] = None
+
+def _wallclock_seconds(solver: Any) -> Optional[float]:
+    """Pyomo uses UndefinedData for an unreported time, even when getattr has a default."""
+    raw = getattr(solver, 'wallclock_time', None)
+    if isinstance(raw, bool):
+        return None
+    try:
+        seconds = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
 
 def default_ipopt_linear_solver() -> str:
     """ma27 when the installed ipopt build carries HSL, else mumps.
@@ -806,7 +818,7 @@ class HygienePipeline:
             loaded_nonoptimal = self._load_nonoptimal_solution_if_finite(results)
             near_feasible = self._near_feasible_asm2d_details(termination) if self._config.allow_near_feasible_asm2d else None
             success = near_feasible is not None
-        details = {'success': success, 'solver': self._config.solver, 'solver_status': str(results.solver.status), 'termination_condition': termination, 'solve_time': getattr(results.solver, 'wallclock_time', None), 'iterations': getattr(results.solver, 'iterations', None), 'objective_actions': objective_actions, 'loaded_nonoptimal_solution': loaded_nonoptimal}
+        details = {'success': success, 'solver': self._config.solver, 'solver_status': str(results.solver.status), 'termination_condition': termination, 'solve_time': _wallclock_seconds(results.solver), 'iterations': getattr(results.solver, 'iterations', None), 'objective_actions': objective_actions, 'loaded_nonoptimal_solution': loaded_nonoptimal}
         if near_feasible is not None:
             details.update(near_feasible)
             details['loaded_nonoptimal_solution'] = loaded_nonoptimal
@@ -1108,7 +1120,7 @@ class HygienePipeline:
         success = termination == 'optimal'
         if success:
             self._model.solutions.load_from(results)
-        return {'success': success, 'solver': self._config.solver, 'solver_status': status, 'termination_condition': termination, 'solve_time': getattr(results.solver, 'wallclock_time', None), 'iterations': getattr(results.solver, 'iterations', None), 'loaded_nonoptimal_solution': False}
+        return {'success': success, 'solver': self._config.solver, 'solver_status': status, 'termination_condition': termination, 'solve_time': _wallclock_seconds(results.solver), 'iterations': getattr(results.solver, 'iterations', None), 'loaded_nonoptimal_solution': False}
 
     def _run_adm1_egsb_recirculation_continuation(self, options: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Warm-start EGSB from no recirculation to the design recirculation ratio."""
@@ -2034,7 +2046,7 @@ class HygienePipeline:
                 self._model.solutions.load_from(results)
                 adm1_plain_polish = self._polish_plain_adm1_solution(options)
                 adm1_guild_invasion = adm1_cascade_recovery or self._select_adm1_viable_branch(options)
-                return self._transition(PipelineState.SOLVING, True, 'Solve completed successfully', details={'solver_status': status, 'solver': self._config.solver, 'termination_condition': termination, 'solve_time': getattr(results.solver, 'wallclock_time', None), 'iterations': getattr(results.solver, 'iterations', None), 'solver_options': options, 'objective_actions': square_objective_actions, 'loaded_nonoptimal_solution': False, 'asm2d_multistage_preconvergence': asm2d_multistage_preconvergence, 'asm2d_fixed_recycle_continuation': asm2d_fixed_recycle_continuation, 'adm1_recirculation_continuation': adm1_continuation, 'adm1_plain_ipopt_polish': adm1_plain_polish, 'adm1_guild_invasion': adm1_guild_invasion, 'adm1_cascade_recovery': adm1_cascade_recovery, 'adm1_activity_recovery': adm1_activity_recovery, 'asm2d_carbon_no3_forward_warm_start': asm2d_carbon_no3_warm_start, 'asm2d_free_recycle_square_prestage': asm2d_square_prestage})
+                return self._transition(PipelineState.SOLVING, True, 'Solve completed successfully', details={'solver_status': status, 'solver': self._config.solver, 'termination_condition': termination, 'solve_time': _wallclock_seconds(results.solver), 'iterations': getattr(results.solver, 'iterations', None), 'solver_options': options, 'objective_actions': square_objective_actions, 'loaded_nonoptimal_solution': False, 'asm2d_multistage_preconvergence': asm2d_multistage_preconvergence, 'asm2d_fixed_recycle_continuation': asm2d_fixed_recycle_continuation, 'adm1_recirculation_continuation': adm1_continuation, 'adm1_plain_ipopt_polish': adm1_plain_polish, 'adm1_guild_invasion': adm1_guild_invasion, 'adm1_cascade_recovery': adm1_cascade_recovery, 'adm1_activity_recovery': adm1_activity_recovery, 'asm2d_carbon_no3_forward_warm_start': asm2d_carbon_no3_warm_start, 'asm2d_free_recycle_square_prestage': asm2d_square_prestage})
             near_feasible = self._near_feasible_asm2d_details(termination) if self._config.allow_near_feasible_asm2d else None
             if near_feasible is not None:
                 near_feasible['solver'] = self._config.solver

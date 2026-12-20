@@ -53,6 +53,21 @@ def _load_session_for_worker(jobs_dir: Path, session_id: str, params: dict | Non
             pass
         return session
 
+def _qualify_worker_result(result: dict) -> None:
+    """Distinguish a completed job from a strictly optimal terminal solve."""
+    details = result.get('details') or {}
+    solve = details.get('solve_result') or {}
+    if not (solve.get('accepted_near_feasible') or details.get('accepted_near_feasible')):
+        return
+    result['solution_quality'] = 'near_feasible'
+    result['accepted_near_feasible'] = True
+    result['solver_termination_condition'] = solve.get('termination_condition')
+    result['residual_basis'] = solve.get('residual_basis') or details.get('residual_basis')
+    certificate = result.get('certification')
+    if isinstance(certificate, dict):
+        certificate.setdefault('capability_flags', {key: certificate.get(key) for key in ('solve_certified', 'recommendation_eligible', 'cost_certified')})
+        certificate.update(solve_certified=False, recommendation_eligible=False, cost_certified=False, solution_quality='near_feasible')
+
 def _attach_runtime_diagnostics(result: dict, runtime_metadata: dict | None) -> None:
     """Copy build-time runtime diagnostics into the client-visible result."""
     if not isinstance(result, dict) or not isinstance(runtime_metadata, dict):
@@ -291,6 +306,7 @@ def run_full_pipeline(jobs_dir: Path, job_id: str, session_id: str, params: dict
                 result_dict['certification'] = certification
             except Exception as e:
                 print(f'Warning: Failed to extract certification: {e}', file=sys.stderr)
+            _qualify_worker_result(result_dict)
             from watertap_engine_mcp.core.rating_geometry import verify_live_geometry
             verify_live_geometry(session.config.runtime_metadata.get('rating_geometry'), units)
             persist_results_to_session(jobs_dir, session_id, result_dict, success=True, params=params)

@@ -1186,13 +1186,15 @@ class ModelBuilder:
             if duty is not None:
                 if not math.isfinite(duty):
                     raise ModelBuildError('heat_duty must be finite (W)')
-                if t_out_C is not None:
-                    raise ModelBuildError('Specify either heat_duty (W) or outlet_temperature_C, not both')
                 if q_W is not None and (not math.isclose(duty, float(q_W))):
                     raise ModelBuildError('Conflicting heat_duty and heat_duty_W')
             elif t_out_C is None and q_W is None:
                 raise ModelBuildError("GasHeater requires engineering_inputs['heat_duty'] (W) or config 'outlet_temperature_C' or 'heat_duty_W'")
+            if t_out_C is not None and (duty is not None or q_W is not None):
+                raise ModelBuildError('Specify either heat_duty (W) or outlet_temperature_C, not both')
             dpb = ei.get('delta_p_bar')
+            if dpb is not None and float(dpb) != 0 and (not hasattr(unit_block, 'deltaP')):
+                raise ModelBuildError('GasHeater nonzero delta_p_bar requires has_pressure_change=True')
             for t in unit_block.flowsheet().time:
                 if t_out_C is not None:
                     unit_block.outlet.temperature[t].fix(float(t_out_C) + 273.15)

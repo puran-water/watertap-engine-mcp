@@ -187,14 +187,29 @@ def _bind_membrane_passage(passage, session_spec):
     separators = [unit for unit in session_spec['units'] if getattr(unit.get('role'), 'value', unit.get('role', '')) == 'anaerobic_thickener']
     if len(separators) != 1:
         raise RatingGeometryError(f'membrane_particulate_passage [fraction] needs exactly one AnMBR membrane separator; the compiled template has {len(separators)}')
+    from watertap_engine_mcp.core.property_registry import PropertyPackageType
+    from watertap_engine_mcp.templates.adm1 import separator_components
     separator = separators[0]
+    package = session_spec.get('property_package')
+    if isinstance(package, str):
+        package = PropertyPackageType.__members__.get(package)
+    if not isinstance(package, PropertyPackageType) or not package.name.startswith('MODIFIED_ADM1'):
+        raise RatingGeometryError('membrane_particulate_passage [fraction] needs a modified ADM1 package')
+    required = set(separator_components(package))
     splits = {}
     for fix in session_spec.get('dof_fixes', []):
         index = _split_fraction_index(fix['var_name']) if fix['unit_id'] == separator['unit_id'] else None
         if index is not None:
-            splits[index[1]] = (index[0], fix)
+            outlet, component = index
+            time = fix['var_name'].split('[', 1)[1].split(',', 1)[0].strip()
+            if outlet != 'permeate' or time not in {'0', '0.0'} or component in splits or (component not in required):
+                raise RatingGeometryError(f'membrane_particulate_passage [fraction] requires one time-zero permeate split per component, got {fix['var_name']!r}')
+            splits[component] = (outlet, fix)
     if 'H2O' not in splits:
         raise RatingGeometryError(f'{separator['unit_id']} (Separator): the compiled membrane fixes no solvent permeate split; the stage (b) membrane_particulate_passage [fraction] cannot be carried')
+    missing = required.difference(splits)
+    if missing:
+        raise RatingGeometryError(f'membrane_particulate_passage [fraction] missing permeate splits for {sorted(missing)}')
     solvent = float(splits['H2O'][1]['value'])
     rows = []
     for component, (outlet, fix) in sorted(splits.items()):

@@ -28,7 +28,7 @@ from typing import Any, Dict, List, Literal, Optional, Sequence
 from puran_mcp_support.engineering.models.simulation_seed import SimulationSeed
 from puran_mcp_support.engineering.simulation_role_graph import DESIGNED_GRAPH_FAMILY_ADM1, DESIGNED_GRAPH_FAMILY_ASM2D
 from puran_mcp_support.engineering.topology.engine_dag import ResolvedSeedConnection, resolve_seed_connections
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from watertap_engine_mcp.core.default_provider import DefaultProvider, RoleResolvedTopology
 from watertap_engine_mcp.core.property_registry import PropertyPackageType
 from watertap_engine_mcp.core.roles import ADM1_SINGLE_STAGE_REQUIRED_ROLES, ADM1_TWO_STAGE_REQUIRED_ROLES, ASM2D_MBR_RETENTATE_RECYCLE_REQUIRED_ROLES, ASM2D_MLE_RECYCLE_REQUIRED_ROLES, RoleResolver, UnitRole, normalize_role
@@ -103,11 +103,18 @@ class _IXExecutableBasis(BaseModel):
 
 class _IXEngineeringInputs(BaseModel):
     model_config = ConfigDict(extra='forbid', populate_by_name=True, allow_inf_nan=False)
-    service_flow_rate: float = Field(gt=0.0)
-    langmuir_ca: float = Field(gt=0.0, alias='langmuir_Ca_2+')
+    service_flow_rate: float = Field(ge=1.0, le=40.0)
+    langmuir_ca: float = Field(gt=0.0, le=1.1, alias='langmuir_Ca_2+')
     resin_max_capacity: float = Field(gt=0.0)
-    bed_depth: float = Field(gt=0.0)
-    number_columns: float = Field(gt=0.0)
+    bed_depth: float = Field(gt=0.0, le=3.0)
+    number_columns: float = Field(ge=1.0)
+
+    @field_validator('langmuir_ca')
+    @classmethod
+    def nonsingular_langmuir(cls, value: float) -> float:
+        if value == 1.0:
+            raise ValueError('IonExchange0D Langmuir coefficient cannot equal one')
+        return value
 
 class _IXConstructorBasis(BaseModel):
     model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
@@ -525,7 +532,12 @@ def _compile_gas_plan(seeds: Sequence[SimulationSeed]) -> WaterTAPSeedBuildPlan:
             config.update({'swept_vol_m3_s': ei.get('swept_vol_m3_s'), 'capacity_slide': ei.get('capacity_slide', 1.0), 'volume_ratio_Vi': ei.get('volume_ratio_Vi'), 'k_isentropic': ei.get('k_isentropic'), 'cp_mol': ei.get('cp_mol'), 'eta_vol': ei.get('eta_vol'), 'eta_mech': ei.get('eta_mech'), 'eta_motor': ei.get('eta_motor'), 'f_oil': ei.get('f_oil'), 'discharge_pressure_bar': ei.get('discharge_pressure_bar'), 'saturated_capacity': bool(ei.get('saturated_capacity', False))})
             compressor_ids.append(unit_id)
         elif seed.unit_type == 'GasHeater':
-            config.update({'has_pressure_change': bool(ei.get('has_pressure_change', False)), 'outlet_temperature_C': ei.get('outlet_temperature_C'), 'heat_duty_W': ei.get('heat_duty_W'), 'delta_p_bar': ei.get('delta_p_bar')})
+            targets = ('outlet_temperature_C', 'heat_duty_W', 'heat_duty')
+            if sum((ei.get(k) is not None for k in targets)) != 1:
+                raise ValueError(f'GasHeater {unit_id} requires exactly one temperature or duty input')
+            if ei.get('delta_p_bar') and (not ei.get('has_pressure_change')):
+                raise ValueError(f'GasHeater {unit_id} nonzero delta_p_bar requires has_pressure_change=True')
+            config.update({'has_pressure_change': bool(ei.get('has_pressure_change', False)), 'outlet_temperature_C': ei.get('outlet_temperature_C'), 'heat_duty_W': ei.get('heat_duty_W') if ei.get('heat_duty') is None else ei['heat_duty'], 'delta_p_bar': ei.get('delta_p_bar')})
         units.append({'unit_id': unit_id, 'unit_type': seed.unit_type, 'config': config, 'engineering_inputs': {}})
     connections: List[Dict[str, Any]] = []
     for seed in seeds:

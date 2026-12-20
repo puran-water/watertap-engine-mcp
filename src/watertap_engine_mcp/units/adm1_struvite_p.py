@@ -77,11 +77,19 @@ def struvite_saturation(totals: Mapping[str, float], temperature_k: float, water
     omega = a_mg * a_nh4 * a_po4 / 10.0 ** struvite_log10_ksp(temperature_k)
     return {'omega': omega, 'pH': spec['pH'], 'speciation': spec}
 
+def _nonnegative_reagent(value):
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise ValueError('Struvite reagent inputs must be finite and nonnegative')
+    return number
+
 def struvite_equilibrium(state: Mapping[str, float], *, mg_dose: float, temperature_k: float, water_kg_m3: float=997.0, dose_anion_equivalents_per_mg: float=2.0) -> dict:
     """The unit's equilibrium solved in Python: extent xi (kmol/m^3) with Omega(xi) = 1 when the dosed liquor is
     supersaturated, else xi = 0. ``state``: inlet S_IN, S_IP, S_Mg, S_IC, S_K, the VFAs (kg/m^3) and the
     ``cations`` / ``anions`` lumps (kmol/m^3). Omega falls monotonically with xi (each total falls and the released
     acidity lowers pH), so bisection brackets the unique root."""
+    mg_dose = _nonnegative_reagent(mg_dose)
+    dose_anion_equivalents_per_mg = _nonnegative_reagent(dose_anion_equivalents_per_mg)
 
     def at(xi):
         return struvite_saturation(_outlet_totals(state, mg_dose, xi, dose_anion_equivalents_per_mg), temperature_k, water_kg_m3)
@@ -129,7 +137,7 @@ class ADM1StruvitePRemovalData(UnitModelBlockData):
     CONFIG = UnitModelBlockData.CONFIG()
     CONFIG.declare('property_package', ConfigValue(default=useDefault, domain=is_physical_parameter_block, description='Modified-ADM1 liquid property package'))
     CONFIG.declare('property_package_args', ConfigBlock(implicit=True, description='Arguments passed to the property package state blocks'))
-    CONFIG.declare('dose_anion_equivalents_per_mg', ConfigValue(default=2.0, domain=float, description='Strong-anion equivalents the Mg reagent adds per mol Mg (2 for MgCl2, 0 for MgO / Mg(OH)2)'))
+    CONFIG.declare('dose_anion_equivalents_per_mg', ConfigValue(default=2.0, domain=_nonnegative_reagent, description='Strong-anion equivalents the Mg reagent adds per mol Mg (2 for MgCl2, 0 for MgO / Mg(OH)2)'))
     CONFIG.declare('complementarity_epsilon', ConfigValue(default=1e-07, domain=float, description='Smoothing of the Fischer-Burmeister extent / saturation complementarity'))
 
     def build(self):
@@ -155,7 +163,7 @@ class ADM1StruvitePRemovalData(UnitModelBlockData):
         molal = pyunits.mol / pyunits.kg
         mw = pyunits.kg / pyunits.kmol
         self.mg_dose = Var(time, initialize=0.0, domain=NonNegativeReals, units=kg_m3, doc='External magnesium dose, kg ELEMENTAL Mg per m^3 of feed (reagent strength conversion is outside the unit)')
-        self.dose_anion_equivalents_per_mg = Param(initialize=float(self.config.dose_anion_equivalents_per_mg), mutable=True, doc='Strong-anion equivalents per mol Mg dosed (2 MgCl2, 0 MgO / Mg(OH)2)')
+        self.dose_anion_equivalents_per_mg = Param(initialize=float(self.config.dose_anion_equivalents_per_mg), within=NonNegativeReals, validate=lambda _, x: math.isfinite(x), mutable=True, doc='Strong-anion equivalents per mol Mg dosed (2 MgCl2, 0 MgO / Mg(OH)2)')
         self.complementarity_epsilon = Param(initialize=float(self.config.complementarity_epsilon), mutable=True, doc='Fischer-Burmeister smoothing')
         self.phosphorus_removed = Var(time, initialize=0.0, domain=Reals, units=kg_m3, doc='Soluble inorganic P transferred to struvite, kg P/m^3 feed')
         self.nitrogen_removed = Var(time, initialize=0.0, domain=Reals, units=kg_m3, doc='Ammonium N transferred to struvite, kg N/m^3 feed')
@@ -171,9 +179,10 @@ class ADM1StruvitePRemovalData(UnitModelBlockData):
         self.conc_pair = Var(time, self.pair_set, initialize=1e-05, domain=Reals, units=molar, doc='Outlet Mg ion-pair concentration, kmol/m^3')
         self.saturation_ratio = Var(time, initialize=1.0, domain=Reals, units=pyunits.dimensionless, doc='Outlet struvite saturation ratio Omega = a_Mg a_NH4 a_PO4 / Ksp')
 
-        @self.Expression(time, doc='Outlet struvite saturation index log10(Omega)')
+        @self.Expression(time, doc='Reported log10(max(Omega, 0) + 1e-30), with -30 at zero activity')
         def saturation_index(blk, t):
-            return log10(blk.saturation_ratio[t] + 1e-30)
+            ratio = blk.saturation_ratio[t]
+            return log10((ratio + abs(ratio)) / 2 + 1e-30)
 
         @self.Expression(time, doc='Struvite extent, kmol/m^3 feed')
         def struvite_extent(blk, t):
@@ -373,7 +382,7 @@ class ADM1StruvitePRemovalData(UnitModelBlockData):
         """The outlet equilibrium at time ``t`` (default the first) as plain numbers."""
         t = self.flowsheet().time.first() if t is None else t
         ratio = float(value(self.saturation_ratio[t]))
-        return {'model': 'struvite_solubility_equilibrium_davies_mg_pairs_v1', 'pH': float(value(self.pH[t])), 'saturation_ratio': ratio, 'saturation_index': math.log10(ratio) if ratio > 0 else float('-inf'), 'ionic_strength_molal': float(value(self.ionic_strength[t])), 'struvite_kg_m3': float(value(self.struvite_precipitated[t])), 'phosphorus_removed_kg_m3': float(value(self.phosphorus_removed[t])), 'nitrogen_removed_kg_m3': float(value(self.nitrogen_removed[t])), 'magnesium_precipitated_kg_m3': float(value(self.magnesium_precipitated[t])), 'log_ksp_25c': STRUVITE_LOG_KSP_25C, 'ksp_source': STRUVITE_KSP_SOURCE}
+        return {'model': 'struvite_solubility_equilibrium_davies_mg_pairs_v1', 'pH': float(value(self.pH[t])), 'saturation_ratio': ratio, 'saturation_index': float(value(self.saturation_index[t])), 'saturation_index_at_floor': ratio <= 0, 'ionic_strength_molal': float(value(self.ionic_strength[t])), 'struvite_kg_m3': float(value(self.struvite_precipitated[t])), 'phosphorus_removed_kg_m3': float(value(self.phosphorus_removed[t])), 'nitrogen_removed_kg_m3': float(value(self.nitrogen_removed[t])), 'magnesium_precipitated_kg_m3': float(value(self.magnesium_precipitated[t])), 'log_ksp_25c': STRUVITE_LOG_KSP_25C, 'ksp_source': STRUVITE_KSP_SOURCE}
 
     def initialize_build(self, state_args=None, outlvl=idaeslog.NOTSET, solver=None, optarg=None):
         """Seed the inlet, solve the equilibrium in Python (``struvite_equilibrium``), set every outlet and

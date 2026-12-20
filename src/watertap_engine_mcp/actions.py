@@ -887,7 +887,9 @@ def _build_preflight_payload(session_id: str, session: FlowsheetSession, unit_id
                 if spec_set_status.valid and spec_set_status.mode == 'recovery_fixed':
                     payload['missing_engineering_inputs'][current_unit_id] = [item for item in payload['missing_engineering_inputs'][current_unit_id] if item.get('target_variable') != 'area' and item.get('key') not in {'area', 'area_m2'}]
             current_dof = payload['unit_dof'].get(current_unit_id)
-            if total_dof != 0 and isinstance(current_dof, (int, float)) and (current_dof > 0):
+            if unit_inst.unit_type == 'ADM1StruvitePRemoval':
+                payload['live_dof_requirements'][current_unit_id] = []
+            elif total_dof != 0 and isinstance(current_dof, (int, float)) and (current_dof > 0):
                 live_requirements = _live_dof_requirements(unit_block)
                 registered_targets = {item['target_variable'] for item in payload['engineering_requirements'][current_unit_id]}
                 payload['live_dof_requirements'][current_unit_id] = [item for item in live_requirements if item['target_variable'] not in registered_targets]
@@ -1080,6 +1082,14 @@ def list_translators() -> List[Dict[str, Any]]:
     """
     return [{'name': t.name, 'source': t.source_pkg.name, 'destination': t.dest_pkg.name, 'module_path': t.module_path, 'requires_reaction_packages': t.requires_reaction_packages, 'description': t.description} for t in TRANSLATORS.values()]
 
+def _profile_preview_geometry(profile: Any) -> Dict[str, str]:
+    """Mirror the geometry exclusions in ModelBuilder._apply_profile_auto_fixes."""
+    from watertap_engine_mcp.core.rating_geometry import GEOMETRY_UNITS
+    return {item.name: GEOMETRY_UNITS[item.name.split('[', 1)[0]] for item in profile.auto_fixed_variables if item.name.split('[', 1)[0] in GEOMETRY_UNITS} if profile is not None else {}
+
+def _preview_geometry_arguments(geometry: Dict[str, str]) -> List[Dict[str, str]]:
+    return [{'argument': 'fixed_vars', 'variable': name, 'units': units} for name, units in geometry.items()]
+
 def get_unit_spec(unit_type: str) -> Dict[str, Any]:
     """Get full specification for a unit type.
 
@@ -1094,7 +1104,8 @@ def get_unit_spec(unit_type: str) -> Dict[str, Any]:
         spec = get_unit_spec_from_registry(unit_type)
         support_profiles = []
         for profile in supported_unit_profiles(spec):
-            support_profiles.append({'name': profile.name, 'description': profile.description, 'property_package': profile.property_package.name if profile.property_package is not None else None, 'require_session_default_package': profile.require_session_default_package, 'unit_config_defaults': profile.config_defaults, 'unit_config_constraints': profile.config_constraints, 'allowed_config_keys': sorted(profile.allowed_config_keys), 'required_session_package_config': profile.required_session_package_config, 'required_solutes': profile.required_solutes, 'session_package_config_constraints': profile.session_package_config_constraints, 'package_config_normalizer': profile.package_config_normalizer, 'engineering_inputs': [_engineering_input_payload(item) for item in profile.engineering_inputs or [effective_input for effective_input in effective_engineering_inputs(spec, profile.property_package or spec.compatible_property_packages[0], profile.config_defaults or profile.config_constraints)]], 'auto_fixed_variables': [{'name': auto_fix.name, 'value': auto_fix.value, 'use_existing_value': auto_fix.use_existing_value, 'description': auto_fix.description} for auto_fix in profile.auto_fixed_variables]})
+            geometry = _profile_preview_geometry(profile)
+            support_profiles.append({'name': profile.name, 'description': profile.description, 'property_package': profile.property_package.name if profile.property_package is not None else None, 'require_session_default_package': profile.require_session_default_package, 'unit_config_defaults': profile.config_defaults, 'unit_config_constraints': profile.config_constraints, 'allowed_config_keys': sorted(profile.allowed_config_keys), 'required_session_package_config': profile.required_session_package_config, 'required_solutes': profile.required_solutes, 'allow_additional_solutes': profile.allow_additional_solutes, 'session_package_config_constraints': profile.session_package_config_constraints, 'package_config_normalizer': profile.package_config_normalizer, 'engineering_inputs': [_engineering_input_payload(item) for item in profile.engineering_inputs or [effective_input for effective_input in effective_engineering_inputs(spec, profile.property_package or spec.compatible_property_packages[0], profile.config_defaults or profile.config_constraints)]], 'auto_fixed_variables': [{'name': auto_fix.name, 'value': auto_fix.value, 'use_existing_value': auto_fix.use_existing_value, 'description': auto_fix.description} for auto_fix in profile.auto_fixed_variables if auto_fix.name not in geometry], 'required_preview_geometry': _preview_geometry_arguments(geometry)})
         return {'unit_type': spec.unit_type, 'class_name': spec.class_name, 'module_path': spec.module_path, 'category': spec.category.value, 'compatible_property_packages': [p.name for p in spec.compatible_property_packages], 'engineering_inputs': [_engineering_input_payload(item) for item in effective_engineering_inputs(spec, spec.compatible_property_packages[0], None)], 'input_contract': unit_input_contract_summary(spec, spec.compatible_property_packages[0], None), 'typical_values': spec.typical_values, 'n_inlets': spec.n_inlets, 'n_outlets': spec.n_outlets, 'inlet_names': spec.inlet_names, 'outlet_names': spec.outlet_names, 'port_roles': spec.port_roles, 'config_schema': _build_unit_config_schema(unit_type), 'is_idaes_unit': spec.is_idaes_unit, 'description': spec.description, 'support_profiles': support_profiles, 'solve_supported': spec.solve_supported, 'calculation_class': spec.calculation_class, 'recommendation_eligible': spec.recommendation_eligible, 'costing_supported': spec.costing.supported, 'costing_supported_packages': list(spec.costing.supported_packages), 'costing_source': spec.costing.source.value}
     except KeyError:
         return {'error': f'Unknown unit type: {unit_type}'}
@@ -1130,6 +1141,18 @@ def _modified_asm2d_kinetics_refusal(exc: Optional[BaseException]) -> Optional[M
         exc = exc.__cause__ or exc.__context__
     return None
 
+def _underflow_control(unit_type: str, block: Any=None) -> Dict[str, Any]:
+    """Expose supported scalar Params separately from required DOF fixes."""
+    key = {'Thickener': 'p_thick', 'DewateringUnit': 'p_dewat'}.get(unit_type)
+    if key is None:
+        return {}
+    control = {'var_name': key, 'units': '-', 'range': '(0, 1]', 'description': 'Underflow suspended solids fraction (0.08 means 8%). TSS_rem independently sets the fraction of inlet solids captured.', 'override': 'fix_variable'}
+    if block is not None:
+        param = getattr(block, key, None)
+        if param is not None and param.value is not None:
+            control['preview_value'] = float(param.value)
+    return {'optional_underflow_control': control}
+
 def preview_unit_build(unit_type: str, property_package: str='SEAWATER', property_package_config: Optional[Dict[str, Any]]=None, config: Optional[Dict[str, Any]]=None, fixed_vars: Optional[Dict[str, float]]=None, preview_feed_temperature_C: Optional[float]=None) -> Dict[str, Any]:
     """Build an unqualified unit preview; geometry must be explicitly supplied.
 
@@ -1149,7 +1172,7 @@ def preview_unit_build(unit_type: str, property_package: str='SEAWATER', propert
         return {'error': temperature_refusal, 'unit_type': unit_type, 'property_package': property_package}
     try:
         session = FlowsheetSession(config=SessionConfig(session_id='preview', id_strategy='preview', default_property_package=pkg_type, property_package_config=property_package_config or {}))
-        normalized_config, _ = _normalize_supported_unit(session, unit_type, config or {})
+        normalized_config, profile = _normalize_supported_unit(session, unit_type, config or {})
         session.add_unit('preview_unit', unit_type, normalized_config)
         for variable, value in (fixed_vars or {}).items():
             session.fix_variable('preview_unit', variable, value, native=True)
@@ -1160,6 +1183,7 @@ def preview_unit_build(unit_type: str, property_package: str='SEAWATER', propert
         payload['config_schema'] = _build_unit_config_schema(unit_type)
         return payload
     build_failure: Dict[str, BaseException] = {}
+    preview_controls = {}
 
     def _preview_model(preview_session: FlowsheetSession) -> tuple[Any, Any, Dict[str, Any]]:
         from watertap_engine_mcp.utils.model_builder import ModelBuilder
@@ -1170,8 +1194,15 @@ def preview_unit_build(unit_type: str, property_package: str='SEAWATER', propert
         except Exception as exc:
             build_failure['exc'] = exc
             raise
-        return (builder, model, builder.get_units())
+        units = builder.get_units()
+        preview_controls.update(_underflow_control(unit_type, units.get('preview_unit')))
+        return (builder, model, units)
     payload = _build_preflight_payload('preview', session, unit_id='preview_unit', model_factory=_preview_model)
+    if payload.get('build_success'):
+        payload.update(preview_controls)
+        if preview_controls:
+            control = payload['optional_underflow_control']
+            control['source'] = 'fixed_vars' if control['var_name'] in (fixed_vars or {}) else 'model_default'
     payload['unit_type'] = unit_type
     payload['property_package'] = property_package
     payload['config_schema'] = _build_unit_config_schema(unit_type)
@@ -1180,6 +1211,14 @@ def preview_unit_build(unit_type: str, property_package: str='SEAWATER', propert
     payload['preview_context'] = {'feed_temperature_C': None if temperature_k is None else round(temperature_k - 273.15, 6), 'used_for': 'modified_asm2d_kinetics' if temperature_used else None, 'discovery_only': True}
     if temperature_k is not None and (not temperature_used) and payload.get('build_success'):
         payload['warnings'].append('preview_feed_temperature_C was not used: no ModifiedASM2d reactor of this preview takes its kinetic set from it')
+    from watertap_engine_mcp.core.rating_geometry import RatingGeometryError
+    failure = build_failure.get('exc')
+    if isinstance(failure, RatingGeometryError) or isinstance(getattr(failure, '__context__', None), RatingGeometryError):
+        missing = [{'code': 'preview_geometry_required', 'argument': 'fixed_vars', 'variable': name, 'units': units} for name, units in _profile_preview_geometry(profile).items() if name not in (fixed_vars or {})]
+        if missing:
+            payload['status'] = 'prerequisite_required'
+            payload['issue_codes'].append('preview_geometry_required')
+            payload['missing_prerequisites'] = missing
     refusal = _modified_asm2d_kinetics_refusal(build_failure.get('exc'))
     if refusal is not None:
         try:
@@ -2586,6 +2625,8 @@ def load_zo_parameters(session_id: str, unit_id: str, database: str='default', p
                 unit_block.load_parameters_from_database(use_default_removal=True)
             from pyomo.environ import value
             param_names = ['removal_frac_mass_comp', 'recovery_frac_mass_H2O', 'energy_electric_flow_vol_inlet', 'electricity']
+            if unit_inst.unit_type == 'CentrifugeZO':
+                param_names.append('polymer_dose')
             for pname in param_names:
                 param = getattr(unit_block, pname, None)
                 if param is not None:
@@ -2609,7 +2650,17 @@ def load_zo_parameters(session_id: str, unit_id: str, database: str='default', p
     unit_inst.zo_config['process_subtype'] = process_subtype
     unit_inst.zo_config['parameters_loaded'] = parameters_loaded
     session_manager.save(session)
-    return {'session_id': session_id, 'unit_id': unit_id, 'database': database, 'process_subtype': process_subtype, 'parameters_loaded': parameters_loaded, 'persisted': True, 'success': True}
+    warnings = []
+    if unit_inst.unit_type in {'CentrifugeZO', 'ScreenZO'}:
+        equipment = unit_inst.unit_type.removesuffix('ZO')
+        for name, loaded_value in parameters_loaded.items():
+            if loaded_value != 0:
+                continue
+            if name.startswith('removal_frac_mass_comp'):
+                warnings.append(f'{name} is zero. Check the solute-specific removal or database fallback before assuming {equipment.lower()} solids capture.')
+            elif name.startswith('energy_electric_flow_vol_inlet'):
+                warnings.append(f'{equipment} electricity intensity is zero. Verify equipment power before estimating operating cost.')
+    return {'session_id': session_id, 'unit_id': unit_id, 'database': database, 'process_subtype': process_subtype, 'parameters_loaded': parameters_loaded, **({'warnings': warnings} if warnings else {}), 'persisted': True, 'success': True}
 
 def list_zo_databases() -> List[Dict[str, Any]]:
     """List available zero-order parameter databases.
@@ -5884,6 +5935,40 @@ def _adm1_methanogenic_digester(builder: Any, units: Dict[str, Any]) -> Any:
             return unit
     return units.get('Digester')
 
+def _retained_cstr_outlets(builder, payload, settled, targets):
+    """Replace internal mixed liquor with the two external liquid streams.
+
+    Only the reduced, no-return build has its reactor outlet at the boundary.
+    The ideal separators preserve dissolved composition and reactor pH.
+    """
+    import pyomo.environ as pyo
+    from watertap_engine_mcp.templates.adm1 import RetainedCSTRTemplateUnits, retained_srt_report
+    ids = RetainedCSTRTemplateUnits()
+    units = builder.get_units()
+    reactor = payload.pop('liquid_effluent')
+    payload['reactor_liquid'] = reactor
+    components = reactor['conc_mass_comp_kg_m3']
+    if not components:
+        raise ValueError('Missing mixed liquor concentrations')
+
+    def external(port):
+        return {'flow_m3_d': float(pyo.value(port.flow_vol[0])) * 86400, 'temperature_K': float(pyo.value(port.temperature[0])), 'pH': reactor['pH'], 'conc_mass_comp_kg_m3': {name: float(pyo.value(port.conc_mass_comp[0, name])) for name in components}}
+    if ids.settler in units or ids.sludge in units:
+        effluent = external(units[ids.settler].overflow)
+        waste = external(units[ids.sludge].waste)
+        recycle = float(pyo.value(units[ids.sludge].recycle.flow_vol[0])) * 86400
+    elif (targets.get('recycle_ratio'), targets.get('waste_flow_m3_per_day'), targets.get('particulate_passage')) == (0, 0, 1):
+        effluent = reactor
+        waste = None
+        recycle = 0.0
+    else:
+        raise ValueError('Missing retained CSTR separators')
+    report = retained_srt_report(volume_liquid_m3=settled['digester_volume_liquid_m3'], reactor_kg_m3=components, effluent_flow_m3_d=effluent['flow_m3_d'], effluent_kg_m3=effluent['conc_mass_comp_kg_m3'], waste_flow_m3_d=waste['flow_m3_d'] if waste else 0.0, waste_kg_m3=waste['conc_mass_comp_kg_m3'] if waste else {})
+    settled.update(retention=report, solids_retention_time_days=report['srt_d'], recycle_flow_m3_d=recycle)
+    payload['liquid_effluent'] = effluent
+    if waste:
+        payload['excess_sludge'] = waste
+
 def _adm1_effluent_payload(builder: Any, time: float=0.0) -> Dict[str, Any]:
     """Minimal ADM1 digester effluent payload read straight off the solved model.
 
@@ -6037,7 +6122,22 @@ def _solve_built_adm1_session(*, session_id: str, template_label: str, requested
         except Exception as exc:
             print(f'Warning: failed to persist ADM1 solved_state/process_diagnostics for session {session_id}: {exc}', file=sys.stderr)
         effluent_payload = _adm1_effluent_payload(builder)
-        design_parameters_settled = {'digester_state': digester_state, 'hydraulic_retention_time_days': design_parameters.get('hydraulic_retention_time_days'), 'digester_volume_liquid_m3': design_parameters.get('digester_volume_liquid_m3'), 'digester_volume_vapor_m3': design_parameters.get('digester_volume_vapor_m3')}
+        external: Dict[str, Any] = {}
+        if template_label in ('adm1_anmbr', 'adm1_contact', 'adm1_egsb'):
+            from watertap_engine_mcp.results.adm1_outlets import external_products
+            external['digester_volume_liquid_m3'] = design_parameters.get('digester_volume_liquid_m3')
+            try:
+                external_products(template_label, builder.get_units(), effluent_payload, external)
+            except (KeyError, ValueError, TypeError, AttributeError, ArithmeticError) as exc:
+                effluent_payload.pop('liquid_effluent', None)
+                warnings.append(f'ADM1 external liquid products unavailable: {exc}')
+        design_parameters_settled = {**external, 'digester_state': digester_state, 'hydraulic_retention_time_days': design_parameters.get('hydraulic_retention_time_days'), 'digester_volume_liquid_m3': design_parameters.get('digester_volume_liquid_m3'), 'digester_volume_vapor_m3': design_parameters.get('digester_volume_vapor_m3')}
+        if template_label == 'adm1_cstr_retained':
+            try:
+                _retained_cstr_outlets(builder, effluent_payload, design_parameters_settled, design_targets)
+            except (KeyError, ValueError, TypeError, AttributeError, ArithmeticError) as exc:
+                effluent_payload.pop('liquid_effluent', None)
+                warnings.append(f'Retained CSTR external outlets and SRT unavailable: {exc}')
         chemistry_handoff_error: Exception | None = None
         if mineral_chemistry_case is not None:
             try:
@@ -6074,7 +6174,7 @@ def _solve_built_adm1_session(*, session_id: str, template_label: str, requested
     if isinstance(failed_volume_m3, (int, float)) and float(failed_volume_m3) > 10000.0 and isinstance(failed_hrt_days, (int, float)):
         remediation.append(f"The digester failed at a large absolute liquid volume ({float(failed_volume_m3):,.0f} m3 at HRT {float(failed_hrt_days):.1f} d). Pass an explicit design-basis HRT via design_targets={{'target_hrt_days': ...}} (e.g. 15 d, a standard mesophilic CSTR value inside the 10-40 d technology envelope) to size a smaller basin: initialization robustness degrades with absolute volume, not digestion physics.")
     report = _universal_infeasibility_report(model_family='adm1', solver_status='pipeline_failed', termination_condition='adm1_solve_not_optimal', message=result.message or 'ADM1 digester solve did not reach optimal.', remediation=remediation, diagnostic_basis={'session_id': session_id, 'failure': failure_details, 'hydraulic_retention_time_days': failed_hrt_days, 'digester_volume_liquid_m3': failed_volume_m3})
-    return SolveResult(status='infeasible_structured', solution_quality='infeasible_structured', solve_seconds=time.monotonic() - started, effluent=_adm1_effluent_payload(builder), design_parameters_settled={'digester_state': digester_state}, stream_closure={}, diagnostics=base_diagnostics, solver_infeasibility_report=report, flowsheet_svg=flowsheet_svg, artifact_id='', artifact_path='', warnings=warnings)
+    return SolveResult(status='infeasible_structured', solution_quality='infeasible_structured', solve_seconds=time.monotonic() - started, effluent={} if template_label in ('adm1_anmbr', 'adm1_contact', 'adm1_egsb') else _adm1_effluent_payload(builder), design_parameters_settled={'digester_state': digester_state}, stream_closure={}, diagnostics=base_diagnostics, solver_infeasibility_report=report, flowsheet_svg=flowsheet_svg, artifact_id='', artifact_path='', warnings=warnings)
 
 def _solve_adm1_flowsheet(*, topology_template: str, plant_flow_kld: float, influent_basis: Optional[Dict[str, Any]], design_targets: Dict[str, Any], objective_spec: str, solver: Optional[str], convergence_budget_seconds: int, project_ref: str, plant_slug: str, workflow_run_id: Optional[str], started: float, mineral_chemistry_case: Optional[Dict[str, Any]]) -> 'SolveResult':
     """Build + solve a WaterTAP ADM1 / mADM1 digester preset (roadmap A4 PR1).
@@ -6162,9 +6262,12 @@ def _kinetics_refusal(exc, *, analysis_mode='rating', termination_condition='mod
     message = str(exc)
     return _universal_empty_result(status='infeasible_structured', solve_seconds=0.0, diagnostics={'analysis_mode': analysis_mode, 'kinetics_refusal': message}, report=_universal_infeasibility_report(model_family='asm2d', solver_status='not_started', termination_condition=termination_condition, message=message, remediation=[message], diagnostic_basis={'analysis_mode': analysis_mode, 'ruling': TEMPLATE_KINETICS_RULING_ID}))
 
-def _geometry_refusal(exc, *, analysis_mode='rating'):
+def _geometry_refusal(exc, *, analysis_mode='rating', topology_source=None):
     message = str(exc)
-    return _universal_empty_result(status='infeasible_structured', solve_seconds=0.0, diagnostics={'analysis_mode': analysis_mode, 'geometry_contract_error': message}, report=_universal_infeasibility_report(model_family='geometry_contract', solver_status='not_started_or_invalidated', termination_condition='geometry_contract_violation', message=message, remediation=[message], diagnostic_basis={'analysis_mode': analysis_mode}))
+    basis = {'analysis_mode': analysis_mode}
+    if topology_source is not None:
+        basis['topology_source'] = topology_source
+    return _universal_empty_result(status='infeasible_structured', solve_seconds=0.0, diagnostics={**basis, 'geometry_contract_error': message}, report=_universal_infeasibility_report(model_family='geometry_contract', solver_status='not_started_or_invalidated', termination_condition='geometry_contract_violation', message=message, remediation=[message], diagnostic_basis=basis))
 
 def solve_flowsheet(topology_template: str, feedstock_class: str, plant_flow_kld: float, influent_basis: Optional[Dict[str, Any]]=None, design_targets: Optional[Dict[str, Any]]=None, objective_spec: str='feasibility', solver: Optional[str]=None, feedstock_overrides: Optional[Dict[str, Any]]=None, mineral_chemistry_case: Optional[Dict[str, Any]]=None, convergence_budget_seconds: int=300, project_ref: str='', plant_slug: str='', workflow_run_id: Optional[str]=None) -> SolveResult:
     """Rate stage-(b) equipment; absent geometry never requests inverse design.
@@ -6484,7 +6587,7 @@ def _solve_designed_adm1_graph(*, designed_graph: Dict[str, Any], topology: 'Rol
     try:
         contract = bind_graph_geometry(plan.session_spec, rating_specification)
     except RatingGeometryError as exc:
-        return _geometry_refusal(exc)
+        return _geometry_refusal(exc, topology_source=TOPOLOGY_SOURCE_DESIGNED_GRAPH)
     topo = session_spec_to_build_topology(plan.session_spec)
     topo.setdefault('metadata', {})['rating_geometry'] = contract
     topo['metadata']['analysis_mode'] = 'rating'
@@ -6544,7 +6647,7 @@ def solve_designed_graph(designed_graph: Dict[str, Any], template_config: Option
     try:
         contract = bind_graph_geometry(plan.session_spec, rating_specification)
     except RatingGeometryError as exc:
-        return _geometry_refusal(exc)
+        return _geometry_refusal(exc, topology_source=TOPOLOGY_SOURCE_DESIGNED_GRAPH)
     topo = session_spec_to_build_topology(plan.session_spec)
     topo.setdefault('metadata', {})['rating_geometry'] = contract
     topo['metadata']['analysis_mode'] = 'rating'
@@ -7602,7 +7705,12 @@ def get_unit_requirements(unit_type: str, property_package: Optional[str]=None, 
         spec = get_unit_spec_from_registry(unit_type)
     except KeyError:
         return {'error': f'Unknown unit type: {unit_type}'}
-    result = {'unit_type': unit_type, 'category': spec.category.name if spec.category else None, 'engineering_requirements': {'engineering_inputs': [_engineering_input_payload(item) for item in effective_engineering_inputs(spec, spec.compatible_property_packages[0], config)], 'input_contract': unit_input_contract_summary(spec, spec.compatible_property_packages[0], config), 'typical_values': spec.typical_values}, 'ports': {'inlets': spec.n_inlets, 'outlets': spec.n_outlets, 'inlet_names': spec.inlet_names, 'outlet_names': spec.outlet_names}, 'compatible_property_packages': [pkg.name for pkg in spec.compatible_property_packages], 'config_schema': _build_unit_config_schema(unit_type), 'is_idaes_unit': spec.is_idaes_unit, 'module_path': spec.module_path}
+    try:
+        package = _normalize_property_package(property_package) if property_package else spec.compatible_property_packages[0]
+    except ValueError as exc:
+        return {'error': str(exc)}
+    result = {'unit_type': unit_type, 'category': spec.category.name if spec.category else None, 'engineering_requirements': {'preview_geometry_by_profile': {profile.name: _preview_geometry_arguments(geometry) for profile in supported_unit_profiles(spec) if (geometry := _profile_preview_geometry(profile))}, 'engineering_inputs': [_engineering_input_payload(item) for item in effective_engineering_inputs(spec, package, config)], 'input_contract': unit_input_contract_summary(spec, package, config), 'typical_values': spec.typical_values}, 'ports': {'inlets': spec.n_inlets, 'outlets': spec.n_outlets, 'inlet_names': spec.inlet_names, 'outlet_names': spec.outlet_names}, 'compatible_property_packages': [pkg.name for pkg in spec.compatible_property_packages], 'config_schema': _build_unit_config_schema(unit_type), 'is_idaes_unit': spec.is_idaes_unit, 'module_path': spec.module_path}
+    result['engineering_requirements'].update(_underflow_control(unit_type))
     if property_package:
         result['live_preview'] = preview_unit_build(unit_type=unit_type, property_package=property_package, property_package_config=property_package_config, config=config)
     return result
