@@ -185,6 +185,40 @@ class ASM2DBiologicalConfig:
         crossflow_split = 1.0 / crossflow_ratio
         return max(0.0001, min(configured, crossflow_split))
 
+    def return_ratio_water_split(self, include_mbr: bool) -> float:
+        """Share of the separator's feed water leaving with the treated water at the stated return ratio (issue #49).
+
+        Return ratio r, waste and water split e describe one water balance. With the waste split w the split is exact,
+        (1-e)(1-w) = r/(1+r); with a sludge age the model solves the waste flow and this is the starting value,
+        WAS/Q = a(1-e) with a the reactor volume over feed flow and sludge age. The stated ratio governs: a split that is
+        also stated and gives another ratio is refused.
+        """
+        ratio = float(self.ras_recycle_ratio)
+        if include_mbr:
+            escape = float(self.membrane_particulate_permeate_fraction)
+            stated = float(self.membrane_soluble_permeate_fraction)
+            stated = stated if stated < 0.95 else None
+        else:
+            escape = float(self.clarifier_particulate_effluent_fraction)
+            stated = float(self.clarifier_soluble_effluent_fraction)
+            stated = None if stated == type(self).clarifier_soluble_effluent_fraction else stated
+        if self.target_srt_days is None:
+            waste = float(self.default_waste_fraction)
+            split = 1.0 - ratio / ((1.0 + ratio) * (1.0 - waste))
+            implied = None if stated is None else (1.0 - stated) * (1.0 - waste) / (1.0 - (1.0 - stated) * (1.0 - waste))
+            held, tolerance = (f'waste split of {waste:.4g}', 0.01)
+        else:
+            volume = sum((float(v or 0.0) for v in (self.anoxic_volume_m3, self.aerobic_volume_m3, self.post_anoxic_volume_m3)))
+            drawn = min(volume / (float(self.feed_flow_m3_per_day) * float(self.target_srt_days)) / (1.0 - escape), 0.95)
+            split = (1.0 - drawn) / (1.0 + ratio - drawn)
+            implied = None if stated is None else (1.0 - drawn * (1.0 - stated)) / stated - 1.0
+            held, tolerance = (f'sludge age of {float(self.target_srt_days):.4g} d', 0.05)
+        if not 0.0 < split < 1.0:
+            raise ValueError(f'A return ratio of {ratio:.4g} cannot be drawn with a {held}: no water would leave as treated water')
+        if implied is not None and abs(implied - ratio) > tolerance * max(ratio, 1e-06):
+            raise ValueError(f'The stated return ratio {ratio:.4g} and the stated water split {stated:.4g} disagree: with a {held} that split returns {implied:.4g} times the feed, and the ratio needs a split of {split:.4g}. State one of them')
+        return split
+
     def _bounded_ratio_payload(self, *, ratio_name: str, target_ratio: Optional[float], bounds: Tuple[float, float], initial_value: float) -> Dict[str, Any]:
         lower, upper = bounds
         lower = float(lower)
@@ -429,7 +463,7 @@ class Asm2dPresetProvider(DefaultProvider):
         ras_pressure = topology.single_id(UnitRole.RAS_PRESSURE)
         direct_modified_mbr_do = _uses_modified_asm2d(config) and include_mbr and config.combined_mbr_recycle and (config.target_do_mg_l is not None)
         fixes = [*([{'unit_id': anoxic, 'var_name': 'volume[0]', 'value': config.anoxic_volume_m3}] if family['include_anoxic'] else []), {'unit_id': aerobic, 'var_name': 'volume[0]', 'value': config.aerobic_volume_m3}, {'unit_id': ras_pressure, 'var_name': 'outlet.pressure[0]', 'value': config.feed_pressure_Pa}]
-        if include_mbr and (not config.combined_mbr_recycle) and (config.ras_recycle_ratio is None):
+        if not (include_mbr and config.combined_mbr_recycle):
             fixes.append({'unit_id': topology.single_id(UnitRole.MIXER), 'var_name': 'outlet.pressure[0]', 'value': config.feed_pressure_Pa})
         if not direct_modified_mbr_do:
             fixes.append({'unit_id': aerobic, 'var_name': 'KLa', 'value': config.aerobic_kla_per_hr})
@@ -440,9 +474,13 @@ class Asm2dPresetProvider(DefaultProvider):
         if direct_modified_mbr_do:
             fixes.append({'unit_id': aerobic, 'var_name': 'outlet.conc_mass_comp[0,S_O2]', 'value': float(config.target_do_mg_l) / 1000.0})
         if include_mbr:
-            fixes.extend(self._component_split_fixes(topology.single_id(UnitRole.MBR_SEPARATOR), 'permeate', config.effective_membrane_soluble_permeate_fraction(), config.membrane_particulate_permeate_fraction))
+            split_fixes = self._component_split_fixes(topology.single_id(UnitRole.MBR_SEPARATOR), 'permeate', config.effective_membrane_soluble_permeate_fraction(), config.membrane_particulate_permeate_fraction)
         else:
-            fixes.extend(self._component_split_fixes(topology.single_id(UnitRole.SECONDARY_CLARIFIER), 'effluent', config.clarifier_soluble_effluent_fraction, config.clarifier_particulate_effluent_fraction))
+            split_fixes = self._component_split_fixes(topology.single_id(UnitRole.SECONDARY_CLARIFIER), 'effluent', config.clarifier_soluble_effluent_fraction, config.clarifier_particulate_effluent_fraction)
+        if self._return_ratio_governs(include_mbr):
+            solids = _particulate_component_ids(config)
+            split_fixes = [fix for fix in split_fixes if any((fix['var_name'].endswith(f',{component}]') for component in solids))]
+        fixes.extend(split_fixes)
         if _has_alkalinity_target(config):
             fixes.append({'unit_id': topology.single_id(UnitRole.ALKALINITY), 'var_name': 'caustic_dose[0]', 'value': 0.0})
         if _has_chemical_p_target(config):
@@ -452,6 +490,10 @@ class Asm2dPresetProvider(DefaultProvider):
         if config.target_srt_days is None:
             fixes.append({'unit_id': topology.single_id(UnitRole.SLUDGE_SPLITTER), 'var_name': 'split_fraction[0,waste]', 'value': config.default_waste_fraction})
         return fixes
+
+    def _return_ratio_governs(self, include_mbr: bool) -> bool:
+        """A stated return ratio sets the water split; the combined-recycle MBR keeps its own closure."""
+        return self.config.ras_recycle_ratio is not None and (not (include_mbr and self.config.combined_mbr_recycle))
 
     def _scaling_factors(self, topology: RoleResolvedTopology) -> List[Dict[str, Any]]:
         return [{'unit_id': unit_id, 'var_name': 'volume', 'factor': 0.001} for unit_id in self._reactor_ids(topology)]
@@ -482,6 +524,9 @@ class Asm2dPresetProvider(DefaultProvider):
         has_mlr_recycle = family['has_mlr_recycle']
         aerobic = self._aerobic_id(topology)
         constraints: List[Dict[str, Any]] = []
+        if self._return_ratio_governs(include_mbr):
+            solids = set(_particulate_component_ids(config))
+            constraints.append({'type': 'water_split', 'name': 'return_ratio_water_split', 'unit': topology.single_id(UnitRole.MBR_SEPARATOR if include_mbr else UnitRole.SECONDARY_CLARIFIER), 'outlet': 'permeate' if include_mbr else 'effluent', 'components': [c for c in _separator_component_ids(config) if c not in solids], 'initial_value': config.return_ratio_water_split(include_mbr)})
         if config.target_srt_days is not None:
             constraints.append({'type': 'srt', 'name': 'target_srt', 'target_days': config.target_srt_days, 'reactor_units': self._reactor_ids(topology), 'waste_unit': topology.single_id(UnitRole.SLUDGE_SPLITTER), 'waste_port': 'waste', 'biomass_components': list(config.srt_components)})
         mlss_bounds = self.effective_mlss_bounds_mg_l(config.reactor_volumes_fixed, include_mbr=include_mbr)

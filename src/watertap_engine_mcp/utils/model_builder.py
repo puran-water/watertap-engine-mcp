@@ -1488,6 +1488,9 @@ class ModelBuilder:
             if constraint_type == 'recycle_ratio':
                 self._add_recycle_ratio_constraint(index, constraint_spec)
                 continue
+            if constraint_type == 'water_split':
+                self._add_water_split_constraint(constraint_spec)
+                continue
             if constraint_type in ('chemical_p_target', 'target_effluent_p', 'chemical_p'):
                 self._add_chemical_p_target_constraint(index, constraint_spec)
                 continue
@@ -2108,6 +2111,20 @@ class ModelBuilder:
             var.setlb(lower)
         if upper is not None:
             var.setub(upper)
+
+    def _add_water_split_constraint(self, constraint_spec: Dict[str, Any]) -> None:
+        """Leave a separator's water split to the balance; every dissolved component leaves in the water's share."""
+        from pyomo.environ import Constraint
+        unit = self._units.get(constraint_spec.get('unit'))
+        split = getattr(unit, 'split_fraction', None)
+        if split is None:
+            raise ModelBuildError(f'water_split: {constraint_spec.get('unit')} has no split fractions')
+        outlet, start = (constraint_spec['outlet'], float(constraint_spec['initial_value']))
+        dissolved = [c for c in constraint_spec['components'] if c != 'H2O']
+        for component in ('H2O', *dissolved):
+            split[0, outlet, component].unfix()
+            split[0, outlet, component].set_value(start)
+        setattr(self._flowsheet, self._process_constraint_name(constraint_spec.get('name') or 'water_split'), Constraint(dissolved, rule=lambda _b, c: split[0, outlet, c] == split[0, outlet, 'H2O']))
 
     def _add_recycle_ratio_constraint(self, index: int, constraint_spec: Dict[str, Any]) -> None:
         """Add a hydraulic recycle-ratio variable and closure equation."""

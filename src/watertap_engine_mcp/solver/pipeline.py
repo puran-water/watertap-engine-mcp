@@ -559,7 +559,6 @@ class HygienePipeline:
             return None
         free_vars = sorted(free_vars, key=lambda var: 'mlr' not in str(var).lower())[:open_ratios]
         from pyomo.environ import Objective, value
-        settled_start = self._settle_asm2d_train()
         pinned = []
         for var in free_vars:
             val = value(var, exception=False)
@@ -599,23 +598,25 @@ class HygienePipeline:
                 objective.activate()
             for var in pinned:
                 var.unfix()
-        return {'pinned_ratios': len(pinned), 'termination_condition': termination, 'loaded_solution': loaded, 'settled_start': settled_start}
+        return {'pinned_ratios': len(pinned), 'termination_condition': termination, 'loaded_solution': loaded}
 
     def _settle_asm2d_train(self) -> Optional[Dict[str, Any]]:
-        """Start an MBR train from the steady state it settles to (solver.asm2d_settled_start); None without one."""
-        units = self.get_units()
-        target = self._model.find_component('fs.process_constraint_target_srt')
+        """Start a stock ASM2d train from the steady state it settles to (solver.asm2d_settled_start); None without one."""
+        if not self._is_asm2d_biological_model():
+            return None
+        find = self._model.find_component
+        ras, mlr = (find(f'fs.process_var_asm2d_{name}_recycle_ratio') for name in ('ras', 'mlr'))
+        if ras is None:
+            return None
+        target = find('fs.process_constraint_target_srt')
         metadata = getattr(getattr(self._session, 'config', None), 'runtime_metadata', None) or {}
         srt_days = (metadata.get('design_parameters') or {}).get('target_srt_days')
-        if target is None or not target.active or (not srt_days):
-            return None
-        if self._roles.single_unit(R.MBR_SEPARATOR, units) is None or self._asm2d_has_fixed_recycle_target():
+        if target is not None and target.active and (not srt_days):
             return None
         from watertap_engine_mcp.solver.asm2d_settled_start import settle_and_load
-        mlr = [var for var in self._free_recycle_ratio_vars() if 'mlr' in str(var).lower()]
-        return settle_and_load(self._model, self._roles, units, srt_days=float(srt_days), mlr_ratio=self._nominal_recycle_ratio_value(mlr[0]) if mlr else 0.0)
+        return settle_and_load(self._model, self._roles, self.get_units(), srt_days=float(srt_days) if target is not None and target.active else None, mlr_ratio=0.0 if mlr is None else float(mlr.value) if mlr.fixed else self._nominal_recycle_ratio_value(mlr), ras_ratio=float(ras.value) if ras.fixed else None)
 
-    def _hold_settled_internal_recycle(self, prestage: Optional[Dict[str, Any]]) -> List[Any]:
+    def _hold_settled_internal_recycle(self, prestage: Optional[Dict[str, Any]], settled_start: Dict[str, Any]) -> List[Any]:
         """Hold the internal recycle for the main solve where the pre-solve closed on the settled state.
 
         The only objective there keeps the ratios at their nominal values and the settled state has the internal
@@ -623,7 +624,7 @@ class HygienePipeline:
         """
         if not prestage or not prestage.get('loaded_solution'):
             return []
-        if not (prestage.get('settled_start') or {}).get('applied'):
+        if not settled_start.get('applied'):
             return []
         held = [var for var in self._free_recycle_ratio_vars() if 'mlr' in str(var).lower()]
         for var in held:
@@ -2085,10 +2086,10 @@ class HygienePipeline:
                 for reaction in adm1_paired:
                     reaction.release_ion_pairs()
             asm2d_carbon_no3_warm_start = self._run_asm2d_carbon_no3_forward_warm_start(options)
+            settled_start = self._settle_asm2d_train() or {}
             asm2d_square_prestage = self._run_asm2d_free_recycle_square_prestage(options)
             solver = self._configured_solver(options)
-            held_ratios = self._hold_settled_internal_recycle(asm2d_square_prestage)
-            settled_start = (asm2d_square_prestage or {}).get('settled_start') or {}
+            held_ratios = self._hold_settled_internal_recycle(asm2d_square_prestage, settled_start)
             exceeded = [f"The steady state this train settles to needs {item['variable']} = {item['value']:.4g}, {item['side']} the model's limit of {item['limit']:.4g}" for item in settled_start.get('limits_exceeded') or []]
             old_stdout = sys.stdout
             old_stderr = sys.stderr
@@ -2121,7 +2122,7 @@ class HygienePipeline:
                 self._model.solutions.load_from(results)
                 adm1_plain_polish = self._polish_plain_adm1_solution(options)
                 adm1_guild_invasion = adm1_cascade_recovery or self._select_adm1_viable_branch(options)
-                return self._transition(PipelineState.SOLVING, True, 'Solve completed successfully', details={'solver_status': status, 'solver': self._config.solver, 'termination_condition': termination, 'solve_time': _wallclock_seconds(results.solver), 'iterations': getattr(results.solver, 'iterations', None), 'solver_options': options, 'objective_actions': square_objective_actions, 'loaded_nonoptimal_solution': False, 'asm2d_multistage_preconvergence': asm2d_multistage_preconvergence, 'asm2d_fixed_recycle_continuation': asm2d_fixed_recycle_continuation, 'adm1_recirculation_continuation': adm1_continuation, 'adm1_ion_pair_prestage': adm1_ion_pair_prestage, 'adm1_plain_ipopt_polish': adm1_plain_polish, 'adm1_guild_invasion': adm1_guild_invasion, 'adm1_cascade_recovery': adm1_cascade_recovery, 'adm1_activity_recovery': adm1_activity_recovery, 'asm2d_carbon_no3_forward_warm_start': asm2d_carbon_no3_warm_start, 'asm2d_free_recycle_square_prestage': asm2d_square_prestage})
+                return self._transition(PipelineState.SOLVING, True, 'Solve completed successfully', details={'solver_status': status, 'solver': self._config.solver, 'termination_condition': termination, 'solve_time': _wallclock_seconds(results.solver), 'iterations': getattr(results.solver, 'iterations', None), 'solver_options': options, 'objective_actions': square_objective_actions, 'loaded_nonoptimal_solution': False, 'asm2d_multistage_preconvergence': asm2d_multistage_preconvergence, 'asm2d_fixed_recycle_continuation': asm2d_fixed_recycle_continuation, 'adm1_recirculation_continuation': adm1_continuation, 'adm1_ion_pair_prestage': adm1_ion_pair_prestage, 'adm1_plain_ipopt_polish': adm1_plain_polish, 'adm1_guild_invasion': adm1_guild_invasion, 'adm1_cascade_recovery': adm1_cascade_recovery, 'adm1_activity_recovery': adm1_activity_recovery, 'asm2d_carbon_no3_forward_warm_start': asm2d_carbon_no3_warm_start, 'asm2d_free_recycle_square_prestage': asm2d_square_prestage, 'asm2d_settled_start': settled_start or None})
             near_feasible = self._near_feasible_asm2d_details(termination) if self._config.allow_near_feasible_asm2d and (not exceeded) else None
             if near_feasible is not None:
                 near_feasible['solver'] = self._config.solver
@@ -2134,7 +2135,7 @@ class HygienePipeline:
             if exceeded:
                 infeasibility_report = infeasibility_report.model_copy(update={'most_likely_cause': '; '.join(exceeded)})
             ph_guard = self._adm1_ph_target_healthy_basin_guard()
-            details = {'solver_status': status, 'termination_condition': termination, 'convergence_status': 'solver_infeasible_with_diagnostic', 'solver_options': options, 'objective_actions': square_objective_actions, 'loaded_nonoptimal_solution': loaded_nonoptimal, 'asm2d_multistage_preconvergence': asm2d_multistage_preconvergence, 'asm2d_fixed_recycle_continuation': asm2d_fixed_recycle_continuation, 'adm1_recirculation_continuation': adm1_continuation, 'adm1_ion_pair_prestage': adm1_ion_pair_prestage, 'adm1_cascade_recovery': adm1_cascade_recovery, 'adm1_activity_recovery': adm1_activity_recovery, 'asm2d_carbon_no3_forward_warm_start': asm2d_carbon_no3_warm_start, 'asm2d_free_recycle_square_prestage': asm2d_square_prestage, 'solver_infeasibility_report': infeasibility_report.model_dump(mode='python')}
+            details = {'solver_status': status, 'termination_condition': termination, 'convergence_status': 'solver_infeasible_with_diagnostic', 'solver_options': options, 'objective_actions': square_objective_actions, 'loaded_nonoptimal_solution': loaded_nonoptimal, 'asm2d_multistage_preconvergence': asm2d_multistage_preconvergence, 'asm2d_fixed_recycle_continuation': asm2d_fixed_recycle_continuation, 'adm1_recirculation_continuation': adm1_continuation, 'adm1_ion_pair_prestage': adm1_ion_pair_prestage, 'adm1_cascade_recovery': adm1_cascade_recovery, 'adm1_activity_recovery': adm1_activity_recovery, 'asm2d_carbon_no3_forward_warm_start': asm2d_carbon_no3_warm_start, 'asm2d_free_recycle_square_prestage': asm2d_square_prestage, 'asm2d_settled_start': settled_start or None, 'solver_infeasibility_report': infeasibility_report.model_dump(mode='python')}
             warnings = list(exceeded)
             if ph_guard is not None:
                 details['convergence_status'] = 'adm1_ph_target_outside_healthy_basin'
@@ -2455,8 +2456,24 @@ class HygienePipeline:
         tp = s('S_PO4') + s('X_PP') + 0.02 * (s('X_H') + s('X_PAO') + s('X_AUT')) + 0.01 * (s('X_I') + s('X_S')) + 1.0 / 4.87 * s('X_MeP')
         return {'COD_mg_L': cod, 'BOD5_mg_L': bod5, 'TN_mg_L': tn, 'TKN_mg_L': tkn, 'TP_mg_L': tp, 'TSS_mg_L': s('X_TSS')}
 
+    def _hold_optimization_oxygen_floor(self) -> None:
+        """Hold the last aerobic basin at the dissolved oxygen the physicality gate demotes a solve below."""
+        from pyomo.environ import Constraint
+        from puran_mcp_support.engineering.validation.solution_physicality import AEROBIC_DO_FLOOR_MG_L
+        units, fs = (self.get_units(), getattr(self._model, 'fs', self._model))
+        basins = [units[name] for name in self._roles.all_for(R.AEROBIC, units) if units.get(name) is not None]
+        outlet = getattr(basins[-1], 'outlet', None) if basins else None
+        conc = getattr(outlet, 'conc_mass_comp', None)
+        oxygen = next((conc[key] for key in conc if key[-1] == 'S_O2'), None) if conc is not None else None
+        name = 'optimization_aerobic_oxygen_floor'
+        if hasattr(fs, name):
+            fs.del_component(getattr(fs, name))
+        if oxygen is not None and (not oxygen.fixed):
+            setattr(fs, name, Constraint(expr=1000.0 * oxygen >= AEROBIC_DO_FLOOR_MG_L * (1.0 + 0.0001)))
+
     def _add_effluent_guarantee_constraints(self) -> Dict[str, Any]:
         from pyomo.environ import Constraint
+        self._hold_optimization_oxygen_floor()
         metadata = self._universal_optimization_metadata()
         design_targets = metadata.get('design_targets')
         guarantees = {}
@@ -2628,6 +2645,26 @@ class HygienePipeline:
         retry_result = self._solve_current_model(self._optimization_solver_options())
         return {'strategy': 'fixed_feasible_kla_retry', 'fixed_variables': fixed_values, 'design_variable_release': retry_release, 'solve_result': retry_result}
 
+    def _release_kla_after_retry(self, retry: Dict[str, Any], objective_expr: Any) -> Dict[str, Any] | None:
+        """Optimize again with aeration free, from the feasible point the fixed-aeration retry found.
+
+        Returns the solve result when it is cheaper; otherwise the retry's point is put back and None returned.
+        """
+        from pyomo.environ import value
+        held = [self._model.find_component(name) for name in retry.get('fixed_variables') or {}]
+        held = [variable for variable in held if variable is not None]
+        if not held:
+            return None
+        point, before = (self._snapshot_model_variables(), value(objective_expr, exception=False))
+        for variable in held:
+            variable.unfix()
+        result = self._solve_current_model(self._optimization_solver_options())
+        after = value(objective_expr, exception=False) if result.get('success') else None
+        if before is not None and after is not None and (after < before):
+            return result
+        self._restore_model_variables(point)
+        return None
+
     def _accept_nonoptimal_optimization_iterate(self, *, details: Dict[str, Any], constraint_info: Dict[str, Any], solve_result: Dict[str, Any], objective_expr: Any, objective_before: Any) -> Dict[str, Any] | None:
         """Accept a finite optimizer iterate only when it is visibly feasible.
 
@@ -2742,6 +2779,8 @@ class HygienePipeline:
             objective_expr = self._select_optimization_objective(objective_spec)
             objective_before = value(objective_expr, exception=False)
             details['objective_initial'] = objective_before
+            start_meets_guarantees = not self._effluent_constraint_violations(self._effluent_constraint_activity(constraint_info))
+            details['start_meets_guarantees'] = start_meets_guarantees
             solve_result = self._solve_current_model(self._optimization_solver_options())
             details['solve_result'] = solve_result
             if not solve_result.get('success'):
@@ -2750,7 +2789,12 @@ class HygienePipeline:
                     details['optimization_retry'] = retry
                     solve_result = retry['solve_result']
                     details['solve_result'] = solve_result
-                if solve_result.get('success'):
+                released = self._release_kla_after_retry(retry, objective_expr) if retry is not None and solve_result.get('success') else None
+                if released is not None:
+                    solve_result = released
+                    details['solve_result'] = solve_result
+                    details['aeration_released_after_retry'] = True
+                elif solve_result.get('success'):
                     details['stabilized_design_variables'] = {'aerobic_KLa': {'reason': 'fixed_after_released_kla_retry', 'values': retry.get('fixed_variables') if retry else None}}
                 else:
                     accepted_iterate = self._accept_nonoptimal_optimization_iterate(details=details, constraint_info=constraint_info, solve_result=solve_result, objective_expr=objective_expr, objective_before=objective_before)
@@ -2793,7 +2837,7 @@ class HygienePipeline:
                 return self._optimization_failure_transition(snapshot=snapshot, details=details, constraint_info=constraint_info, solve_result=solve_result, reason='post_optimization_diagnostics_failed', message='Optimization diagnostics failed before effluent guarantees were proven; feasibility solution restored', extra_failure_details={'constraint_residuals': [{'name': r.constraint_name, 'residual': r.residual} for r in residual_failures[:10]], 'bound_violations': [{'name': v.variable_name, 'value': v.value, 'type': v.violation_type} for v in violations.details[:10]]})
             objective_after = value(objective_expr, exception=False)
             details['objective_final'] = objective_after
-            if objective_before is not None and objective_after is not None and (float(objective_after) >= float(objective_before) * (1.0 - 1e-06)):
+            if start_meets_guarantees and objective_before is not None and (objective_after is not None) and (float(objective_after) >= float(objective_before) * (1.0 - 1e-06)):
                 return self._optimization_failure_transition(snapshot=snapshot, details=details, constraint_info=constraint_info, solve_result=solve_result, reason='objective_not_improved', message='Optimization did not improve objective; feasibility solution restored', extra_failure_details={'objective_initial': objective_before, 'objective_final': objective_after})
             details['costing'] = self._costing_scalar_payload()
             return self._transition(PipelineState.OPTIMIZATION_SOLVE, True, 'Optimization completed successfully', details=details)

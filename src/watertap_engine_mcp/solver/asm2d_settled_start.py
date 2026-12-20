@@ -1,4 +1,4 @@
-"""The stock ASM2d MBR trains solved from the steady state the plant settles to.
+"""The stock ASM2d recycle trains solved from the steady state the plant settles to.
 
 The per-unit initialization leaves the recycle open by kilograms per second, and IPOPT then wanders: it converged or
 failed on a few per cent of feed flow, and where it converged it could stop on a root that no start of the plant
@@ -8,7 +8,7 @@ stream. The equation set is not trusted to match by construction: the state is k
 the model closes on it, otherwise the model is put back as it was and the caller's own route runs.
 """
 from __future__ import annotations
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from watertap_engine_mcp.core.roles import UnitRole as R
 SECONDS_PER_DAY = 86400.0
 SETTLED_PER_D, TIGHT_PER_D = (1e-06, 1e-12)
@@ -18,7 +18,8 @@ MAX_SRTS = 100
 CLOSURE = 0.001
 ACTIVE_BIOMASS = ('X_AUT', 'X_H', 'X_PAO')
 ALKALINITY = 'S_ALK'
-_TRAIN = {R.FEED, R.MIXER, R.PRE_ANOXIC, R.AEROBIC, R.POST_ANOXIC, R.INTERNAL_RECYCLE_SPLITTER, R.INTERNAL_RECYCLE_PRESSURE, R.MBR_SEPARATOR, R.SLUDGE_SPLITTER, R.RAS_PRESSURE}
+_TRAIN = {R.FEED, R.MIXER, R.PRE_ANOXIC, R.AEROBIC, R.POST_ANOXIC, R.INTERNAL_RECYCLE_SPLITTER, R.INTERNAL_RECYCLE_PRESSURE, R.MBR_SEPARATOR, R.SECONDARY_CLARIFIER, R.SLUDGE_SPLITTER, R.RAS_PRESSURE}
+LEG_D = 20.0
 
 class NotSettled(ValueError):
     """The train is outside this start's shape, or its balances do not rest."""
@@ -35,15 +36,20 @@ def _set(var: Any, number: float) -> None:
         var.set_value(float(number), skip_validation=True)
 
 class _Train:
+    """``srt_days`` None: the sludge splitter's fixed waste share holds. ``ras_ratio`` stated: the water split is
+    calculated (issue #49); None: the separator's fixed water split holds and the return is what it leaves."""
 
-    def __init__(self, model: Any, roles: Any, units: Dict[str, Any], *, srt_days: float, mlr_ratio: float) -> None:
+    def __init__(self, model: Any, roles: Any, units: Dict[str, Any], *, srt_days: Optional[float], mlr_ratio: float, ras_ratio: Optional[float]) -> None:
         import numpy as np
-        self.np, self.model, self.srt, self.mlr = (np, model, float(srt_days), float(mlr_ratio))
+        self.np, self.model, self.srt, self.mlr = (np, model, srt_days, float(mlr_ratio))
+        self.ras = ras_ratio
         one = {role: roles.single_unit(role, units) for role in _TRAIN}
         self.units = one
         known = {id(unit) for unit in one.values() if unit is not None}
         stray = [name for name, unit in units.items() if id(unit) not in known and (not hasattr(unit, 'properties'))]
-        missing = [role.value for role in (R.FEED, R.MIXER, R.AEROBIC, R.MBR_SEPARATOR, R.SLUDGE_SPLITTER, R.RAS_PRESSURE) if one[role] is None]
+        missing = [role.value for role in (R.FEED, R.MIXER, R.AEROBIC, R.SLUDGE_SPLITTER, R.RAS_PRESSURE) if one[role] is None]
+        if (one[R.MBR_SEPARATOR] is None) == (one[R.SECONDARY_CLARIFIER] is None):
+            missing.append('one solids separator')
         if stray or missing:
             raise NotSettled(f'units outside the settled train {stray}, missing {missing}')
         if (one[R.INTERNAL_RECYCLE_SPLITTER] is None) != (one[R.INTERNAL_RECYCLE_PRESSURE] is None):
@@ -67,9 +73,19 @@ class _Train:
         self.feed_flow = _value(self.feed_state.flow_vol) * SECONDS_PER_DAY
         self.feed = np.array([_value(self.var(self.feed_state, c)) for c in self.components])
         self.volumes = [_value(_scalar(unit.volume)) for unit in self.reactors]
-        split = one[R.MBR_SEPARATOR].split_fraction
-        self.permeate_water = _value(split[0, 'permeate', 'H2O'])
-        self.permeate = np.array([_value(split[0, 'permeate', c]) for c in self.components])
+        membrane = one[R.MBR_SEPARATOR] is not None
+        self.separator = one[R.MBR_SEPARATOR if membrane else R.SECONDARY_CLARIFIER]
+        self.treated, self.thickened = ('permeate', 'retentate') if membrane else ('effluent', 'underflow')
+        split = self.separator.split_fraction
+        if split[0, self.treated, 'H2O'].fixed != (ras_ratio is None):
+            raise NotSettled('the water split and the return ratio are both held, or neither is')
+        self.water = _value(split[0, self.treated, 'H2O'])
+        self.leaving = np.array([_value(split[0, self.treated, c]) for c in self.components])
+        self.with_water = np.array([not split[0, self.treated, c].fixed for c in self.components])
+        share = one[R.SLUDGE_SPLITTER].split_fraction[0, 'waste']
+        if (srt_days is None) != share.fixed:
+            raise NotSettled('the waste split and the sludge age are both held, or neither is')
+        self.waste_share = _value(share)
         self.biomass = [self.components.index(c) for c in ACTIVE_BIOMASS]
         self.oxygen = self.components.index('S_O2')
         self.aeration = [(k, _value(_scalar(unit.KLa)) * 24.0, _value(_scalar(unit.S_O_eq))) for k, unit in enumerate(self.reactors) if hasattr(unit, 'eq_mass_transfer')]
@@ -107,22 +123,35 @@ class _Train:
         return -self.np.array([_value(body) for body in bodies]) / slopes * SECONDS_PER_DAY
 
     def flows(self, conc: Any) -> Dict[str, float]:
-        """m3/d: the waste that holds the sludge age, then the return the fixed membrane split leaves."""
-        inventory = sum((v * conc[k][self.biomass].sum() for k, v in enumerate(self.volumes)))
-        thickened = ((1.0 - self.permeate[self.biomass]) * conc[-1][self.biomass]).sum() / (1.0 - self.permeate_water)
-        if thickened <= 0.0:
-            raise NotSettled('no biomass reaches the membrane')
-        waste = inventory / self.srt / thickened
-        forward = (self.feed_flow - waste) / self.permeate_water
-        returned = forward - self.feed_flow
-        if returned <= 0.0:
-            raise NotSettled('the membrane split leaves no sludge return at this sludge age')
-        return {'waste': waste, 'forward': forward, 'ras': returned, 'mlr': self.mlr * self.feed_flow, 'mixed': forward + self.mlr * self.feed_flow, 'permeate': forward * self.permeate_water, 'retentate': returned + waste}
+        """m3/d, and the water split: feed = treated water + waste, with waste = per_thickened x (1 - split)."""
+        feed, water = (self.feed_flow, self.water)
+        if self.srt is None:
+            kept = 1.0 - self.waste_share
+            if self.ras is not None:
+                water = 1.0 - self.ras / ((1.0 + self.ras) * kept)
+            forward = feed / (1.0 - (1.0 - water) * kept)
+            waste = self.waste_share * (1.0 - water) * forward
+        else:
+            inventory = sum((v * conc[k][self.biomass].sum() for k, v in enumerate(self.volumes)))
+            settled = ((1.0 - self.leaving[self.biomass]) * conc[-1][self.biomass]).sum()
+            if settled <= 0.0:
+                raise NotSettled('no biomass reaches the separator')
+            per_thickened = inventory / self.srt / settled
+            if self.ras is not None:
+                forward = feed * (1.0 + self.ras)
+                water = (feed - per_thickened) / (forward - per_thickened)
+            waste = per_thickened * (1.0 - water)
+            forward = (feed - waste) / water if water > 0.0 else 0.0
+        returned = forward - feed
+        if returned <= 0.0 or not 0.0 < water < 1.0:
+            raise NotSettled('the water split leaves no sludge return, or no treated water, at this waste')
+        return {'waste': waste, 'forward': forward, 'ras': returned, 'mlr': self.mlr * feed, 'water': water, 'mixed': forward + self.mlr * feed, 'treated': forward * water, 'thickened': returned + waste}
 
     def streams(self, conc: Any, flow: Dict[str, float]) -> Dict[str, Any]:
-        retentate = conc[-1] * (1.0 - self.permeate) / (1.0 - self.permeate_water)
-        mixed = (self.feed_flow * self.feed + flow['ras'] * retentate + flow['mlr'] * conc[self.aerobic]) / flow['mixed']
-        return {'mixed': mixed, 'retentate': retentate, 'permeate': conc[-1] * self.permeate / self.permeate_water}
+        leaving = self.np.where(self.with_water, flow['water'], self.leaving)
+        thickened = conc[-1] * (1.0 - leaving) / (1.0 - flow['water'])
+        mixed = (self.feed_flow * self.feed + flow['ras'] * thickened + flow['mlr'] * conc[self.aerobic]) / flow['mixed']
+        return {'mixed': mixed, 'thickened': thickened, 'treated': conc[-1] * leaving / flow['water']}
 
     def through(self, k: int, flow: Dict[str, float]) -> float:
         return flow['mixed'] if k <= self.aerobic else flow['forward']
@@ -154,14 +183,14 @@ class _Train:
 
     def settle(self) -> Dict[str, Any]:
         from scipy.integrate import solve_ivp
-        np, values, days = (self.np, self.start(), 0.0)
+        np, values, days, span = (self.np, self.start(), 0.0, float(self.srt or LEG_D))
         while self.unrest(values) > SETTLED_PER_D:
-            if days >= MAX_SRTS * self.srt:
-                raise NotSettled(f'the train does not rest within {MAX_SRTS} sludge ages')
-            leg = solve_ivp(self.derivative, (0.0, self.srt), values, method='BDF', rtol=1e-06, atol=1e-09)
+            if days >= MAX_SRTS * span:
+                raise NotSettled(f'the train does not rest within {MAX_SRTS * span:.0f} days')
+            leg = solve_ivp(self.derivative, (0.0, span), values, method='BDF', rtol=1e-06, atol=1e-09)
             if not leg.success:
                 raise NotSettled(f'the integration stopped: {leg.message}')
-            values, days = (np.clip(leg.y[:, -1], 0.0, None), days + self.srt)
+            values, days = (np.clip(leg.y[:, -1], 0.0, None), days + span)
         for _ in range(12):
             base, jacobian = self.jacobian(values)
             unrest = self.unrest(values, base)
@@ -193,9 +222,9 @@ class _Train:
             _set(state.flow_vol, volume_flow / SECONDS_PER_DAY)
             for component, number in zip(self.components, numbers):
                 _set(self.var(state, component), number)
-        mixer, sludge, membrane = (unit[R.MIXER], unit[R.SLUDGE_SPLITTER], unit[R.MBR_SEPARATOR])
+        mixer, sludge, separator = (unit[R.MIXER], unit[R.SLUDGE_SPLITTER], self.separator)
         put(mixer.mixed_state[0], flow['mixed'], stream['mixed'])
-        put(mixer.ras_state[0], flow['ras'], stream['retentate'])
+        put(mixer.ras_state[0], flow['ras'], stream['thickened'])
         upstream = stream['mixed']
         for k, reactor in enumerate(self.reactors):
             put(self.state(reactor, 'in'), self.through(k, flow), upstream)
@@ -211,19 +240,23 @@ class _Train:
                 put(self.state(unit[R.INTERNAL_RECYCLE_PRESSURE], side), flow['mlr'], aerobic)
             _set(splitter.split_fraction[0, 'internal_recycle'], flow['mlr'] / flow['mixed'])
             _set(splitter.split_fraction[0, 'forward'], flow['forward'] / flow['mixed'])
-        put(membrane.mixed_state[0], flow['forward'], last)
-        put(membrane.permeate_state[0], flow['permeate'], stream['permeate'])
-        put(membrane.retentate_state[0], flow['retentate'], stream['retentate'])
-        for key, fraction in membrane.split_fraction.items():
-            if key[1] == 'retentate':
-                _set(fraction, 1.0 - _value(membrane.split_fraction[0, 'permeate', key[2]]))
-        put(sludge.mixed_state[0], flow['retentate'], stream['retentate'])
-        put(sludge.recycle_state[0], flow['ras'], stream['retentate'])
-        put(sludge.waste_state[0], flow['waste'], stream['retentate'])
-        _set(sludge.split_fraction[0, 'recycle'], flow['ras'] / flow['retentate'])
-        _set(sludge.split_fraction[0, 'waste'], flow['waste'] / flow['retentate'])
+        treated = getattr(separator, f'{self.treated}_state')[0]
+        put(separator.mixed_state[0], flow['forward'], last)
+        put(treated, flow['treated'], stream['treated'])
+        put(getattr(separator, f'{self.thickened}_state')[0], flow['thickened'], stream['thickened'])
+        for key, fraction in separator.split_fraction.items():
+            if key[1] == self.treated:
+                _set(fraction, flow['water'])
+        for key, fraction in separator.split_fraction.items():
+            if key[1] == self.thickened:
+                _set(fraction, 1.0 - _value(separator.split_fraction[0, self.treated, key[2]]))
+        put(sludge.mixed_state[0], flow['thickened'], stream['thickened'])
+        put(sludge.recycle_state[0], flow['ras'], stream['thickened'])
+        put(sludge.waste_state[0], flow['waste'], stream['thickened'])
+        _set(sludge.split_fraction[0, 'recycle'], flow['ras'] / flow['thickened'])
+        _set(sludge.split_fraction[0, 'waste'], flow['waste'] / flow['thickened'])
         for side in ('in', 'out'):
-            put(self.state(unit[R.RAS_PRESSURE], side), flow['ras'], stream['retentate'])
+            put(self.state(unit[R.RAS_PRESSURE], side), flow['ras'], stream['thickened'])
         for block in self.model.component_data_objects(Block, descend_into=True):
             if hasattr(block, 'pressure') and hasattr(block, 'flow_vol'):
                 for pressure in block.pressure.values():
@@ -233,8 +266,8 @@ class _Train:
                 owned = getattr(unit[role], name, None) if unit[role] is not None else None
                 for variable in owned.values() if owned is not None else ():
                     _set(variable, number)
-        for name, source in (('permeate', membrane.permeate_state[0]), ('waste', sludge.waste_state[0])):
-            for product in self._products(name):
+        for name, port, source in (('treated', getattr(separator, self.treated), treated), ('waste', sludge.waste, sludge.waste_state[0])):
+            for product in self._products(port):
                 put(product, flow[name], [_value(self.var(source, c)) for c in self.components])
         for k, reactor in enumerate(self.reactors):
             volume, block = (reactor.control_volume, reactor.control_volume.reactions[0])
@@ -254,9 +287,9 @@ class _Train:
                     if 'process_var_asm2d_' in variable.name:
                         calculate_variable_from_constraint(variable, row)
 
-    def _products(self, name: str) -> List[Any]:
-        source = {'permeate': self.units[R.MBR_SEPARATOR].permeate, 'waste': self.units[R.SLUDGE_SPLITTER].waste}[name]
-        return [arc.ports[1].parent_block().properties[0] for arc in source.arcs(active=None) if hasattr(arc.ports[1].parent_block(), 'properties')]
+    @staticmethod
+    def _products(port: Any) -> List[Any]:
+        return [arc.ports[1].parent_block().properties[0] for arc in port.arcs(active=None) if hasattr(arc.ports[1].parent_block(), 'properties')]
 
 def _limits_exceeded(model: Any) -> List[Dict[str, Any]]:
     from pyomo.environ import Var
@@ -269,13 +302,13 @@ def _limits_exceeded(model: Any) -> List[Dict[str, Any]]:
                 out.append({'variable': var.name, 'value': float(var.value), 'limit': float(bound), 'side': side})
     return out
 
-def settle_and_load(model: Any, roles: Any, units: Dict[str, Any], *, srt_days: float, mlr_ratio: float) -> Dict[str, Any]:
+def settle_and_load(model: Any, roles: Any, units: Dict[str, Any], *, srt_days: Optional[float], mlr_ratio: float, ras_ratio: Optional[float]=None) -> Dict[str, Any]:
     """Settle the train and leave the model on that state; ``applied`` False, with the reason and the model as it was,
     where the train has another shape, does not rest, or any equation of the model does not close on the state."""
     from pyomo.environ import Constraint, Var, value
     before = [(v, v.value) for v in model.component_data_objects(Var, descend_into=True)]
     try:
-        train = _Train(model, roles, units, srt_days=srt_days, mlr_ratio=mlr_ratio)
+        train = _Train(model, roles, units, srt_days=srt_days, mlr_ratio=mlr_ratio, ras_ratio=ras_ratio)
         settled = train.settle()
         train.load(settled.pop('values'))
         worst, name = (0.0, None)
