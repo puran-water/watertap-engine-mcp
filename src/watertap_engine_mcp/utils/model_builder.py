@@ -8,6 +8,7 @@ to be used in worker.py which runs in a subprocess where heavy imports
 are acceptable.
 """
 import importlib
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 from watertap_engine_mcp.core.session import FlowsheetSession, UnitInstance, Connection
@@ -1083,6 +1084,29 @@ class ModelBuilder:
         """
         try:
             ei = dict(getattr(self, '_pending_gas_inputs', {}).get(unit_inst.unit_id, {}))
+            if unit_inst.engineering_inputs and all((v is None for v in ei.values())):
+                from watertap_engine_mcp.core.rating_geometry import require_number
+                compiled = compile_engineering_inputs(UNITS['GasMembraneStage1D'], self._session.config.default_property_package, unit_inst.config, unit_inst.engineering_inputs)
+                for key, units in (('area', 'cm^2'), ('length', 'cm'), ('sweep_side_outlet.pressure[0]', 'Pa')):
+                    require_number(compiled.get(key), key, units, 'GasMembraneStage1D')
+                covered = set()
+                for path, value in compiled.items():
+                    if not path.startswith('permeance'):
+                        continue
+                    require_number(value, path, 'GPU', 'GasMembraneStage1D')
+                    if not path.startswith('permeance['):
+                        raise ModelBuildError('Specify indexed permeance, e.g. permeance[0,*,CO2]')
+                    var, index = self._resolve_variable_path(unit_block, path)
+                    targets = var if isinstance(var, list) else [(var, index)]
+                    for obj, idx in targets:
+                        if obj is not unit_block.permeance or idx not in unit_block.permeance:
+                            raise ModelBuildError(f'Unknown permeance selection {path}')
+                        if idx in covered:
+                            raise ModelBuildError(f'Overlapping permeance selection {path}')
+                        covered.add(idx)
+                if covered != set(unit_block.permeance):
+                    raise ModelBuildError('Supply indexed permeance for every element and gas component')
+                return
             permeance = ei.get('permeance') or {}
             if not isinstance(permeance, dict) or not permeance:
                 raise ModelBuildError("GasMembraneStage1D requires engineering_inputs['permeance'] as {component: GPU}")
@@ -1128,10 +1152,19 @@ class ModelBuilder:
             if sp:
                 unit_block.set_screw_params(**sp)
             dp = ei.get('discharge_pressure_bar')
-            if dp is None:
-                raise ModelBuildError("GasScrewCompressor requires config['discharge_pressure_bar']")
-            for t in unit_block.flowsheet().time:
-                unit_block.outlet.pressure[t].fix(float(dp) * 100000.0)
+            pressure_pa = compile_engineering_inputs(UNITS['GasScrewCompressor'], self._session.config.default_property_package, unit_inst.config, unit_inst.engineering_inputs).get('outlet.pressure[0]')
+            if pressure_pa is None and dp is None:
+                raise ModelBuildError("GasScrewCompressor requires engineering_inputs['outlet_pressure'] (Pa) or config['discharge_pressure_bar'] (bar)")
+            if pressure_pa is not None:
+                if not math.isfinite(pressure_pa) or pressure_pa <= 0:
+                    raise ModelBuildError('outlet_pressure must be positive and finite (Pa)')
+                if dp is not None and (not math.isclose(float(dp) * 100000.0, pressure_pa)):
+                    raise ModelBuildError('Conflicting outlet_pressure (Pa) and discharge_pressure_bar (bar)')
+            else:
+                if not math.isfinite(float(dp)) or float(dp) <= 0:
+                    raise ModelBuildError('discharge_pressure_bar must be positive and finite (bar)')
+                for t in unit_block.flowsheet().time:
+                    unit_block.outlet.pressure[t].fix(float(dp) * 100000.0)
             if not hasattr(self, '_gas_saturated_capacity'):
                 self._gas_saturated_capacity = {}
             self._gas_saturated_capacity[unit_inst.unit_id] = bool(ei.get('saturated_capacity'))
@@ -1149,13 +1182,21 @@ class ModelBuilder:
             ei = dict(getattr(self, '_pending_gas_heater', {}).get(unit_inst.unit_id, {}))
             t_out_C = ei.get('outlet_temperature_C')
             q_W = ei.get('heat_duty_W')
-            if t_out_C is None and q_W is None:
-                raise ModelBuildError("GasHeater requires config 'outlet_temperature_C' or 'heat_duty_W'")
+            duty = compile_engineering_inputs(UNITS['GasHeater'], self._session.config.default_property_package, unit_inst.config, unit_inst.engineering_inputs).get('heat_duty[0]')
+            if duty is not None:
+                if not math.isfinite(duty):
+                    raise ModelBuildError('heat_duty must be finite (W)')
+                if t_out_C is not None:
+                    raise ModelBuildError('Specify either heat_duty (W) or outlet_temperature_C, not both')
+                if q_W is not None and (not math.isclose(duty, float(q_W))):
+                    raise ModelBuildError('Conflicting heat_duty and heat_duty_W')
+            elif t_out_C is None and q_W is None:
+                raise ModelBuildError("GasHeater requires engineering_inputs['heat_duty'] (W) or config 'outlet_temperature_C' or 'heat_duty_W'")
             dpb = ei.get('delta_p_bar')
             for t in unit_block.flowsheet().time:
                 if t_out_C is not None:
                     unit_block.outlet.temperature[t].fix(float(t_out_C) + 273.15)
-                else:
+                elif duty is None:
                     unit_block.heat_duty[t].fix(float(q_W))
                 if dpb is not None and hasattr(unit_block, 'deltaP'):
                     unit_block.deltaP[t].fix(float(dpb) * 100000.0)
