@@ -9046,6 +9046,10 @@ def evaluate_flowsheet(session_id: str, perturbed_inputs: Optional[Dict[str, Any
     Returns:
         {converged, status, termination_condition, pipeline_state, kpis,
          solved_values, perturbations_applied, warm_started, warnings}
+
+        An unaccepted point always reads solution_quality "infeasible_structured", which is not a verdict on the
+        point: ``point_status`` says whether the solver found it infeasible or it was never evaluated.
+        ``solver_infeasibility_report`` is the solver's report, None where ``diagnostic_available`` is false.
     """
     from watertap_engine_mcp.solver.pipeline import HygienePipeline, PipelineConfig
     from watertap_engine_mcp.utils.model_builder import ModelBuilder
@@ -9115,7 +9119,7 @@ def evaluate_flowsheet(session_id: str, perturbed_inputs: Optional[Dict[str, Any
         failure_fields = _evaluation_failure_fields(None, None, optimization_ran=_evaluation_optimization_ran(history))
     else:
         failed_stage, reason_code, ran = _classify_evaluation_failure(result, details, history)
-        failure_fields = _evaluation_failure_fields(failed_stage, reason_code, optimization_ran=ran)
+        failure_fields = _evaluation_failure_fields(failed_stage, reason_code, optimization_ran=ran, report=_universal_report_from_job({'details': details}))
     payload: Dict[str, Any] = {'converged': converged, 'optimal': optimal, 'near_feasible_accepted': near_feasible_accepted, 'solution_quality': solution_quality, 'residual_basis': residual_basis, **failure_fields, 'status': 'optimal' if optimal else 'near_feasible' if converged and near_feasible_accepted else details.get('convergence_status') or ('converged' if converged else 'not_optimal'), 'termination_condition': termination, 'pipeline_state': pipeline_state, 'perturbations_applied': perturbations_applied, 'warm_started_variables': warm_started, 'warm_start_source': warm_start_source, 'skip_initialization': skip_initialization_effective, 'warnings': list(getattr(result, 'warnings', []) or [])}
     if converged:
         try:
@@ -9132,7 +9136,7 @@ EVALUATION_FAILED_STAGES = ('model_construction', 'scaling', 'initialization', '
 _SOLVER_RAN_STATES = ('solving', 'progressive_tightening', 'relaxed_solve', 'optimization_solve')
 _TERMINATION_REASON_CODES = {'infeasible': 'SOLVER_INFEASIBLE', 'locallyinfeasible': 'SOLVER_INFEASIBLE', 'maxiterations': 'SOLVER_MAX_ITERATIONS', 'maxtimelimit': 'SOLVER_TIME_LIMIT', 'maxevaluations': 'SOLVER_MAX_EVALUATIONS', 'unbounded': 'SOLVER_UNBOUNDED', 'other': 'SOLVER_TERMINATION_OTHER'}
 
-def _evaluation_failure_fields(failed_stage: Optional[str], reason_code: Optional[str], *, optimization_ran: bool) -> Dict[str, Any]:
+def _evaluation_failure_fields(failed_stage: Optional[str], reason_code: Optional[str], *, optimization_ran: bool, report: Optional[Dict[str, Any]]=None) -> Dict[str, Any]:
     if failed_stage is not None and failed_stage not in EVALUATION_FAILED_STAGES:
         raise ValueError(f'unknown evaluation failed_stage {failed_stage!r}')
     point_status = 'accepted' if failed_stage is None else 'infeasible' if failed_stage == 'solver_infeasible' else 'unevaluated'
@@ -9140,6 +9144,8 @@ def _evaluation_failure_fields(failed_stage: Optional[str], reason_code: Optiona
     if failed_stage is not None:
         fields['kpis'] = None
         fields['solution_quality'] = 'infeasible_structured'
+        fields['solver_infeasibility_report'] = report
+        fields['diagnostic_available'] = report is not None
     return fields
 
 def _sanitized_reason_code(code: str) -> str:
