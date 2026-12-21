@@ -2011,7 +2011,17 @@ def autoscale_large_jac(session_id: str) -> Dict[str, Any]:
         return {'session_id': session_id, 'error': 'IDAES scaling utilities not available'}
     except Exception as e:
         return {'session_id': session_id, 'error': f'Autoscaling failed: {e}'}
+_pyomo_action_lock = threading.RLock()
 
+def _serialize_pyomo_action(handler):
+
+    @wraps(handler)
+    def guarded(*args, **kwargs):
+        with _pyomo_action_lock:
+            return handler(*args, **kwargs)
+    return guarded
+
+@_serialize_pyomo_action
 def initialize_unit(session_id: str, unit_id: str, state_args: Optional[Dict[str, Any]]=None) -> Dict[str, Any]:
     """Initialize a single unit.
 
@@ -2145,6 +2155,7 @@ def get_dof_completion_plan(session_id: str, unit_id: Optional[str]=None) -> Dic
     payload = _build_preflight_payload(session_id, session, unit_id=unit_id)
     return dof_completion_plan_from_preflight(session_id, payload)
 
+@_serialize_pyomo_action
 def initialize_flowsheet(session_id: str, tear_streams: Optional[List[str]]=None) -> Dict[str, Any]:
     """Initialize entire flowsheet using IDAES SequentialDecomposition order.
 
@@ -2611,6 +2622,7 @@ def load_zo_parameters(session_id: str, unit_id: str, database: str='default', p
     if unit_block is None:
         return {'session_id': session_id, 'unit_id': unit_id, 'error': f"Unit '{unit_id}' not found in built model"}
     parameters_loaded = {}
+    effective_pump = None
     try:
         if hasattr(unit_block, 'load_parameters_from_database'):
             try:
@@ -2627,6 +2639,12 @@ def load_zo_parameters(session_id: str, unit_id: str, database: str='default', p
             param_names = ['removal_frac_mass_comp', 'recovery_frac_mass_H2O', 'energy_electric_flow_vol_inlet', 'electricity']
             if unit_inst.unit_type == 'CentrifugeZO':
                 param_names.append('polymer_dose')
+            if unit_inst.unit_type == 'DeepWellInjectionZO':
+                from pyomo.environ import units as pyunits
+                param_names.extend(['flow_basis', 'pipe_diameter', 'pipe_distance'])
+                data = db.get_unit_operation_parameters(unit_block._tech_type, subtype=unit_block.config.process_subtype)
+                entry = data.get('lift_height')
+                effective_pump = {'lift_ft': value(pyunits.convert(unit_block.lift_height, to_units=pyunits.ft)), 'eta_pump': value(unit_block.eta_pump), 'eta_motor': value(unit_block.eta_motor), 'database_lift_ft': pyunits.convert_value(entry['value'], from_units=getattr(pyunits, entry['units']), to_units=pyunits.ft) if entry else None}
             for pname in param_names:
                 param = getattr(unit_block, pname, None)
                 if param is not None:
@@ -2651,6 +2669,13 @@ def load_zo_parameters(session_id: str, unit_id: str, database: str='default', p
     unit_inst.zo_config['parameters_loaded'] = parameters_loaded
     session_manager.save(session)
     warnings = []
+    if effective_pump is not None:
+        actual = effective_pump['lift_ft']
+        listed = effective_pump['database_lift_ft']
+        if listed is None:
+            warnings.append(f'Database lift missing. Effective pump lift is {actual:g} ft.')
+        elif abs(actual - listed) > 1e-08:
+            warnings.append(f'Effective pump lift is {actual:g} ft. The database lists {listed:g} ft. Check the hydraulic basis before using the energy estimate.')
     if unit_inst.unit_type in {'CentrifugeZO', 'ScreenZO'}:
         equipment = unit_inst.unit_type.removesuffix('ZO')
         for name, loaded_value in parameters_loaded.items():
@@ -2660,7 +2685,7 @@ def load_zo_parameters(session_id: str, unit_id: str, database: str='default', p
                 warnings.append(f'{name} is zero. Check the solute-specific removal or database fallback before assuming {equipment.lower()} solids capture.')
             elif name.startswith('energy_electric_flow_vol_inlet'):
                 warnings.append(f'{equipment} electricity intensity is zero. Verify equipment power before estimating operating cost.')
-    return {'session_id': session_id, 'unit_id': unit_id, 'database': database, 'process_subtype': process_subtype, 'parameters_loaded': parameters_loaded, **({'warnings': warnings} if warnings else {}), 'persisted': True, 'success': True}
+    return {'session_id': session_id, 'unit_id': unit_id, 'database': database, 'process_subtype': process_subtype, 'parameters_loaded': parameters_loaded, **({'effective_pump': effective_pump} if effective_pump is not None else {}), **({'warnings': warnings} if warnings else {}), 'persisted': True, 'success': True}
 
 def list_zo_databases() -> List[Dict[str, Any]]:
     """List available zero-order parameter databases.
@@ -9105,6 +9130,7 @@ def _solved_state_variable_snapshot(units: Dict[str, Any], solved_state: Any) ->
                 continue
     return snapshot
 
+@_serialize_pyomo_action
 def evaluate_flowsheet(session_id: str, perturbed_inputs: Optional[Dict[str, Any]]=None, warm_start_values: Optional[Dict[str, float]]=None, solver: Optional[str]=None, max_wall_time_s: int=120, skip_initialization: Optional[bool]=None, solver_options: Optional[Dict[str, Any]]=None) -> Dict[str, Any]:
     """Clone, perturb, and solve a flowsheet in-process WITHOUT persistence.
 
