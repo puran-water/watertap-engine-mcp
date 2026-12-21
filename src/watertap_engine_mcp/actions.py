@@ -4138,6 +4138,7 @@ def _side_feeds_target(design_targets: Dict[str, Any], components: List[str], pa
         feeds[role] = {'role': role, 'flow_m3_d': float(flow), 'conc_kg_m3': {c: float(conc[c]) for c in components}}
     return [feeds[role] for role in (UCT_SIDE_FEED_ROLES if uct_direct else SIDE_FEED_ROLES) if role in feeds]
 NON_EBPR_POOLS_PINNED_TARGET = 'non_ebpr_pools_pinned'
+PINNED_SIZING_TEMPLATES = ('asm2d_mle', 'asm2d_mbr', 'asm2d_mbr_aerobic')
 EBPR_ROUTE_TARGET = 'ebpr_steady_state_on_invasion'
 EBPR_SEEDED_UNSCALED_RETRY_RULE = "actions.EBPR_SEEDED_UNSCALED_RETRY_RULE: on a direct asm2d_uct_mbr rating by the walk's route (never the native export), an EBPR-route seeded solve that raises or ends not optimal is solved once more from the settled state unscaled, its own recorded attempt; the retry's answer is the route's"
 STATED_WASTE_FLOW_DIRECT_ONLY_RULE = 'a rating that states waste_flow_m3_d and does not take the direct fixed-volume ModifiedASM2d path is refused by name; the generic pipeline never binds it (actions.STATED_WASTE_FLOW_DIRECT_ONLY_RULE)'
@@ -4410,8 +4411,9 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
     if qwas_m3_d is None:
         return None
     pin_pools = design_targets.get(NON_EBPR_POOLS_PINNED_TARGET) is True
-    if pin_pools and design_targets.get('process_balance_native_export') is not True:
-        raise ValueError(f"{NON_EBPR_POOLS_PINNED_TARGET} is the qualified native export's route only")
+    sizing_pin = engine_template_name in PINNED_SIZING_TEMPLATES
+    if pin_pools and (not sizing_pin) and (design_targets.get('process_balance_native_export') is not True):
+        raise ValueError(f"{NON_EBPR_POOLS_PINNED_TARGET} is the qualified native export's route, or a sizing rating's of {', '.join(PINNED_SIZING_TEMPLATES)}")
     ebpr_route = design_targets.get(EBPR_ROUTE_TARGET) is True
     if ebpr_route and (not pin_pools):
         raise ValueError(f'{EBPR_ROUTE_TARGET} is asked only with {NON_EBPR_POOLS_PINNED_TARGET}')
@@ -4426,7 +4428,7 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
         if carried:
             raise ValueError(f'{UCT_MBR_TEMPLATE} builds no side feed; {carried} would be dropped (its r-return split is stated on the feed alone) ({UCT_NATIVE_EXPORT_RULE})')
     if two_return:
-        carried = [target for target in ('process_balance_native_export', NON_EBPR_POOLS_PINNED_TARGET, EBPR_ROUTE_TARGET, MEMBRANE_TANK_TARGET, ANOXIC_OXYGEN_TARGET, *(() if post_anoxic else (SIDE_FEEDS_TARGET,))) if design_targets.get(target) not in (None, False) and (not (engine_template_name == MBR_POST_NATIVE_TEMPLATE and target in MBR_POST_NATIVE_TARGETS))]
+        carried = [target for target in ('process_balance_native_export', *(() if sizing_pin else (NON_EBPR_POOLS_PINNED_TARGET,)), EBPR_ROUTE_TARGET, MEMBRANE_TANK_TARGET, ANOXIC_OXYGEN_TARGET, *(() if post_anoxic else (SIDE_FEEDS_TARGET,))) if design_targets.get(target) not in (None, False) and (not (engine_template_name == MBR_POST_NATIVE_TEMPLATE and target in MBR_POST_NATIVE_TARGETS))]
         if carried:
             raise ValueError(f"{engine_template_name} is rated on the direct path as a rating only; {carried} read a single-return MBR train (the walk's native route, its pinned PAO pools, PAO invasion test, EBPR route, side feeds and reacting membrane tank) and would be dropped ({DIRECT_CLARIFIER_POST_RATING_RULE})")
     ras_to_aerobic = not uct and _ras_return_target(design_targets, engine_template_name) == 'aerobic'
@@ -4530,6 +4532,8 @@ def _modified_asm2d_mbr_rating_direct_result(*, started: float, engine_template_
             raise ValueError('native process-balance feed concentrations must be finite and nonnegative')
     else:
         feed_conc = {component: max(float((template_config.get('feed_conc_kg_m3') or {}).get(component, 1e-09)), 1e-09) for component in components}
+        if pin_pools and uct_start is None:
+            feed_conc.update(_uct_stated_feed_pools(design_targets))
         if uct_start in ('walk_route', 'pinned'):
             for pool, value in _uct_stated_feed_pools(design_targets).items():
                 feed_conc[pool] = value
