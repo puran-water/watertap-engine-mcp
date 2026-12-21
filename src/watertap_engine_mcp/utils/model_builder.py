@@ -12,7 +12,7 @@ import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 from watertap_engine_mcp.core.session import FlowsheetSession, UnitInstance, Connection
-from watertap_engine_mcp.core.unit_registry import EVAPORATOR_MAX_TEMPERATURE_K, UNITS, AutoFixSpec, UnitProfile, UnitSpec, compile_engineering_inputs, effective_engineering_inputs, resolve_engineering_input, unit_supports_costing_package, normalize_profile_package_config, resolve_unit_support
+from watertap_engine_mcp.core.unit_registry import EVAPORATOR_MAX_TEMPERATURE_K, UNITS, AutoFixSpec, UnitProfile, UnitSpec, _engineering_input_key, compile_engineering_inputs, effective_engineering_inputs, resolve_engineering_input, unit_supports_costing_package, normalize_profile_package_config, resolve_unit_support
 from watertap_engine_mcp.core.property_registry import PROPERTY_PACKAGES, REACTION_PACKAGE_VARIANTS, PropertyPackageType, build_property_package, default_ad_vapor_package, is_asm2d_property_package_type
 from watertap_engine_mcp.core.translator_registry import TRANSLATORS, TranslatorSpec, get_translator
 from watertap_engine_mcp.core.fix_units import FixUnitConversionRefused, to_native
@@ -177,8 +177,9 @@ class ModelBuilder:
             for auto_fix in profile.auto_fixed_variables:
                 from watertap_engine_mcp.core.rating_geometry import GEOMETRY_VARIABLES, GEOMETRY_UNITS, RatingGeometryError
                 if auto_fix.name.split('[')[0] in GEOMETRY_VARIABLES:
-                    supplied = self._session.units[unit_id].fixed_vars
-                    if auto_fix.name not in supplied:
+                    unit_inst = self._session.units[unit_id]
+                    supplied = {*unit_inst.fixed_vars, *unit_inst.engineering_inputs}
+                    if not supplied & {auto_fix.name, _engineering_input_key(auto_fix.name)}:
                         geometry_unit = GEOMETRY_UNITS[auto_fix.name.split('[')[0]]
                         raise RatingGeometryError(f'{unit_id} ({self._session.units[unit_id].unit_type}): stage (b) must supply {auto_fix.name} [{geometry_unit}]; profile defaults cannot specify rating geometry.')
                     continue

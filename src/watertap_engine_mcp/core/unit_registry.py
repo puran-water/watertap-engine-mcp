@@ -356,8 +356,25 @@ def _engineering_input_from_variable_spec(variable_spec: VariableSpec) -> Engine
     return EngineeringInputSpec(key=_engineering_input_key(variable_spec.name), target_variable=variable_spec.name, description=variable_spec.description, units=variable_spec.units, kind=_engineering_input_kind(variable_spec.name, variable_spec.description), typical_min=variable_spec.typical_min, typical_max=variable_spec.typical_max, typical_default=variable_spec.typical_default, indexed=variable_spec.indexed, satisfaction_mode=variable_spec.satisfaction_mode)
 
 def effective_engineering_inputs(spec: UnitSpec, default_property_package: PropertyPackageType, config: Optional[Dict[str, Any]]=None) -> List[EngineeringInputSpec]:
-    """Return the public engineering inputs for a unit/profile match."""
+    """Return the public engineering inputs for a unit/profile match.
+
+    The geometry the matched profile names is an input too: the build refuses a profile default for it
+    (``ModelBuilder._apply_profile_auto_fixes``), so the caller must be told of it and able to state it.
+    """
     matches = _matching_profiles(spec, default_property_package, config)
+    inputs = _declared_engineering_inputs(spec, matches, default_property_package, config)
+    stated = {item.target_variable for item in inputs}
+    for profile, _, _ in matches[:1]:
+        inputs += [_engineering_input_from_variable_spec(variable_spec) for variable_spec in _profile_geometry_specs(profile) if variable_spec.name not in stated]
+    return inputs
+
+def _profile_geometry_specs(profile: UnitProfile) -> List[VariableSpec]:
+    """The equipment dimensions a profile names, which only stage (b) may supply."""
+    from watertap_engine_mcp.core.rating_geometry import GEOMETRY_UNITS
+    return [VariableSpec(name=auto_fix.name, description=f'Sized equipment geometry {auto_fix.name}, from stage (b)', units={'count': '-'}.get(GEOMETRY_UNITS[auto_fix.name.split('[')[0]], GEOMETRY_UNITS[auto_fix.name.split('[')[0]])) for auto_fix in profile.auto_fixed_variables if auto_fix.name.split('[')[0] in GEOMETRY_UNITS]
+
+def _declared_engineering_inputs(spec: UnitSpec, matches: List[Any], default_property_package: PropertyPackageType, config: Optional[Dict[str, Any]]) -> List[EngineeringInputSpec]:
+    """The engineering inputs the profile or unit declares by name."""
     for profile, _, _ in matches:
         if profile.engineering_inputs:
             return list(profile.engineering_inputs)
