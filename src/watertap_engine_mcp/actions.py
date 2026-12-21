@@ -2642,9 +2642,8 @@ def load_zo_parameters(session_id: str, unit_id: str, database: str='default', p
             if unit_inst.unit_type == 'DeepWellInjectionZO':
                 from pyomo.environ import units as pyunits
                 param_names.extend(['flow_basis', 'pipe_diameter', 'pipe_distance'])
-                data = db.get_unit_operation_parameters(unit_block._tech_type, subtype=unit_block.config.process_subtype)
-                entry = data.get('lift_height')
-                effective_pump = {'lift_ft': value(pyunits.convert(unit_block.lift_height, to_units=pyunits.ft)), 'eta_pump': value(unit_block.eta_pump), 'eta_motor': value(unit_block.eta_motor), 'database_lift_ft': pyunits.convert_value(entry['value'], from_units=getattr(pyunits, entry['units']), to_units=pyunits.ft) if entry else None}
+                database_lift_ft = builder.apply_well_lift(unit_block, unit_inst)
+                effective_pump = {'lift_ft': value(pyunits.convert(unit_block.lift_height, to_units=pyunits.ft)), 'eta_pump': value(unit_block.eta_pump), 'eta_motor': value(unit_block.eta_motor), 'database_lift_ft': database_lift_ft}
             for pname in param_names:
                 param = getattr(unit_block, pname, None)
                 if param is not None:

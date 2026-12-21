@@ -65,6 +65,12 @@ class TargetCompatibilityError(ModelBuildError):
 _TARGET_REQUIREMENTS: Dict[str, Dict[str, Any]] = {'chemical_p_target': {'label': 'effluent total-P <- metal-salt dose', 'component_groups': [('S_PO4',), ('X_MeP',)], 'unit': 'chemical_p_dose', 'component_remediation': "ModifiedASM2D carries S_PO4 but has no X_MeP metal-phosphate solid state, so the ASM2D metal-salt P-precipitation surrogate cannot close phosphorus on it. Use property package 'ASM2D' for chemical_p_target, or drop the target and rely on ModifiedASM2D biological P removal (PAO/X_PP/X_PHA).", 'unit_remediation': "Add a ChemicalPhosphorusRemovalASM2D unit (the metal_dose actuator) to the topology, or name an existing one via the constraint 'dose_unit'."}, 'alkalinity_target': {'label': 'effluent alkalinity <- caustic dose', 'component_groups': [('S_ALK', 'S_IC')], 'unit': 'caustic_dose', 'component_remediation': 'The property package carries no alkalinity coordinate (S_ALK on ASM2D / S_IC on ModifiedASM2D). Use an ASM2D / ModifiedASM2D package.', 'unit_remediation': "Add an alkalinity dose unit (an AlkalinityDoseASM2D caustic_dose actuator) to the topology, or name one via the constraint 'dose_unit'."}, 'do_target': {'label': 'aerobic outlet DO <- aeration KLa', 'component_groups': [('S_O2',)], 'unit': 'kla', 'component_remediation': 'The property package carries no dissolved-oxygen component (S_O2); DO control needs an aerobic ASM property package.', 'unit_remediation': "Add or identify an aerobic unit exposing a KLa aeration actuator (name it via the constraint 'actuator_unit'/'kla_unit')."}, 'no3_target': {'label': 'effluent NO3 <- supplemental-carbon dose', 'component_groups': [('S_NO3',)], 'unit': 'carbon_dose', 'component_remediation': 'The property package carries no nitrate component (S_NO3); denitrification control needs an aerobic/anoxic ASM property package.', 'unit_remediation': "Add a SupplementalCarbonDoseASM2D unit (the carbon_dose actuator) to the topology, or name an existing one via the constraint 'dose_unit'."}, 'srt': {'label': 'sludge retention time <- WAS split', 'component_groups': [], 'unit': 'was_splitter', 'unit_remediation': 'SRT control requires a dedicated WAS sludge-splitter actuator (a split_fraction on the named waste port). Add a recuperation / bleed Separator so the SRT closure can free its waste split.'}, 'adm1_temperature_target': {'label': 'digester outlet temperature <- heat duty', 'component_groups': [], 'unit': 'adm1_digester_heat', 'unit_remediation': "temperature_target requires an ADM1 digester (a liquid_phase control volume exposing a heat duty). Name the digester unit via 'target_unit'."}, 'adm1_ph_target': {'label': 'digester pH / strong-ion alkalinity <- base dose', 'component_groups': [], 'unit': 'adm1_base_dose', 'unit_remediation': "adm1_ph_target requires an ADM1BaseDose unit (a caustic_dose driving the mADM1 strong-ion cations pool). Add one ahead of the digester, or name it via 'dose_unit'."}, 'adm1_metal_target': {'label': 'digester soluble-P (S_IP) <- struvite Mg dose', 'component_groups': [('S_IP',)], 'unit': 'adm1_mg_dose', 'component_remediation': "Soluble inorganic phosphorus S_IP exists in ModifiedADM1 only (classic ADM1 has no S_IP state). Use property package 'MODIFIED_ADM1'.", 'unit_remediation': "adm1_metal_target requires an ADM1StruvitePRemoval unit (the mg_dose actuator). Add one, or name an existing one via 'dose_unit'."}}
 _TARGET_CANONICAL: Dict[str, str] = {'srt': 'srt', 'temperature_target': 'adm1_temperature_target', 'adm1_temperature_target': 'adm1_temperature_target', 'target_temperature': 'adm1_temperature_target', 'adm1_ph_target': 'adm1_ph_target', 'adm1_base_dose': 'adm1_ph_target', 'adm1_ph_alkalinity_target': 'adm1_ph_target', 'adm1_caustic_target': 'adm1_ph_target', 'adm1_metal_target': 'adm1_metal_target', 'adm1_struvite_target': 'adm1_metal_target', 'adm1_soluble_p_target': 'adm1_metal_target', 'do_target': 'do_target', 'target_do': 'do_target', 'dissolved_oxygen_target': 'do_target', 'chemical_p_target': 'chemical_p_target', 'target_effluent_p': 'chemical_p_target', 'chemical_p': 'chemical_p_target', 'no3_target': 'no3_target', 'target_effluent_no3': 'no3_target', 'denitrification_target': 'no3_target', 'supplemental_carbon': 'no3_target', 'alkalinity_target': 'alkalinity_target', 'target_alkalinity': 'alkalinity_target', 'ph_target': 'alkalinity_target', 'caustic_target': 'alkalinity_target'}
 
+def _positive_lift_ft(value: Any) -> float:
+    from math import isfinite
+    if isinstance(value, bool) or not isfinite(value) or value <= 0:
+        raise ValueError(f'lift_height must be a positive pump lift in ft, got {value!r}')
+    return float(value)
+
 class ModelBuilder:
     """Builds a Pyomo model from session state."""
 
@@ -3080,7 +3086,28 @@ class ModelBuilder:
                 if database or process_subtype or zo_config.get('parameters_loaded'):
                     unit_block.load_parameters_from_database(use_default_removal=True)
             except Exception:
-                continue
+                pass
+            if unit_inst.unit_type == 'DeepWellInjectionZO':
+                self.apply_well_lift(unit_block, unit_inst)
+
+    @staticmethod
+    def apply_well_lift(unit_block: Any, unit_inst: Any) -> Optional[float]:
+        """Set a disposal well's pump lift and return the database lift in ft.
+
+        WaterTAP builds the pump at 100 ft and its parameter load skips the lift, because the lift is a mutable Param.
+        A lift the caller fixed (``lift_height``, ft) governs; otherwise the database value does.
+        """
+        from pyomo.environ import units as pyunits
+        database = unit_block.config.database
+        if database is None:
+            from watertap.core.wt_database import Database
+            database = Database()
+        entry = database.get_unit_operation_parameters(unit_block._tech_type, subtype=unit_block.config.process_subtype).get('lift_height')
+        listed = pyunits.convert_value(entry['value'], from_units=getattr(pyunits, entry['units']), to_units=pyunits.ft) if entry else None
+        lift = (unit_inst.fixed_vars or {}).get('lift_height', listed)
+        if lift is not None:
+            unit_block.lift_height.set_value(_positive_lift_ft(lift))
+        return listed
 
     def _apply_fixed_variables(self):
         """Apply fixed variables from session to model."""
@@ -3708,6 +3735,12 @@ class ModelBuilder:
                 raise ValueError(f'{var_path} must be a fraction in (0, 1]')
             target.set_value(value)
             return
+        if var_path == 'lift_height':
+            from pyomo.environ import Param
+            target = getattr(unit, var_path, None)
+            if getattr(target, 'ctype', None) is Param and target.mutable:
+                target.set_value(_positive_lift_ft(value))
+                return
         import sys
         label = where or var_path
 
