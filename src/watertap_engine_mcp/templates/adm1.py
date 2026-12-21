@@ -137,17 +137,27 @@ class RetainedCSTRDigestionConfig(ADM1DigestionConfig):
     target_srt_days: Optional[float] = None
 
     def _waste_seed(self) -> Optional[float]:
-        """The excess-sludge flow the SRT-held build starts from, consistent with the target: the settler returns the
-        solids, so the sludge splitter wastes w = V / (SRT Q (1 + R)) of the solids passing the digester, and
-        W = w R Q / (1 - w) (the solve then moves it to hold the SRT exactly)."""
+        """The excess-sludge flow W that holds the target SRT with the stated recycle and passage, from the solids
+        balance alone (any solids: the concentrations cancel). The digester passes Q (1 + R) at X, the effluent loses
+        p X (Q - W), and the underflow R Q + W carries the rest, so
+        V / SRT = p (Q - W) + W (Q (1 + R) - p (Q - W)) / (R Q + W). The settler's splits are fixed from this W, so the
+        solved recycle is the stated one."""
         if self.target_srt_days is None:
             return None
         srt, volume = (float(self.target_srt_days), float(self.volume_liquid_m3 or 0.0))
         q, r = (float(self.feed_flow_m3_per_day), float(self.recycle_ratio or 0.0))
+        p = float(self.particulate_passage or 0.0)
         if not (srt > 0 and volume > 0 and (r > 0)):
             raise ValueError(f'adm1_cstr_retained: target_srt_days {self.target_srt_days!r}, the liquid volume and recycle_ratio {self.recycle_ratio!r} are positive for an SRT held')
-        w = min(volume / (srt * q * (1.0 + r)), 0.9)
-        return min(w * r * q / (1.0 - w), 0.5 * q)
+        leaving = volume / srt
+        if not p * q < leaving < q:
+            raise ValueError(f"adm1_cstr_retained: an SRT of {srt:g} d in {volume:g} m3 needs {leaving:.4g} m3/d of digester contents to leave, between the effluent's own loss {p * q:.4g} and the feed {q:g} m3/d: no excess-sludge flow holds it")
+        low, high = (0.0, q)
+        for _ in range(80):
+            w = 0.5 * (low + high)
+            out = p * (q - w) + w * (q * (1.0 + r) - p * (q - w)) / (r * q + w)
+            low, high = (w, high) if out < leaving else (low, w)
+        return 0.5 * (low + high)
 
     def srt_consistent_waste_fraction(self) -> float:
         """The sludge splitter's waste split the SRT-held build starts from (the generic SRT closure frees it)."""
@@ -665,7 +675,7 @@ class Adm1PresetProvider(DefaultProvider):
         srt_seed = getattr(self.config, 'srt_consistent_waste_fraction', None)
         if callable(srt_seed):
             waste_seed = float(srt_seed())
-        return [{'type': 'srt', 'name': f'{self.profile.family}_finite_srt_inert_purge', 'target_days': float(target_days), 'reactor_units': reactor_units, 'biomass_components': components, 'waste_unit': waste_unit, 'waste_port': self.profile.recycle_waste_outlet, 'waste_split_seed': waste_seed, 'inventory_scale_kg': float(self.config.volume_liquid_m3) * max_solids, 'retained_streams': retained_streams, 'effluent_streams': effluent_streams, 'retained_component_caps_kg_m3': {component: max_solids for component in components}}]
+        return [{'type': 'srt', 'name': f'{self.profile.family}_finite_srt_inert_purge', 'target_days': float(target_days), 'reactor_units': reactor_units, 'biomass_components': components, 'waste_unit': waste_unit, 'waste_port': self.profile.recycle_waste_outlet, 'waste_split_seed': waste_seed, 'inventory_scale_kg': float(self.config.volume_liquid_m3) * max_solids, 'retained_streams': retained_streams, 'effluent_streams': effluent_streams}]
 
     def _scaling_factors(self, topology: RoleResolvedTopology) -> List[Dict[str, Any]]:
         """Return reactor-volume scaling hints.

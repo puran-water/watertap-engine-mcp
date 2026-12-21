@@ -1747,7 +1747,6 @@ class ModelBuilder:
         self._apply_srt_waste_actuator_bounds(waste_actuator, constraint_spec)
         self._register_target_actuator(waste_actuator, constraint_type='srt', constraint_name=name, build_seed=build_seed)
         self._record_srt_target_spec(name, constraint_spec, build_seed=build_seed)
-        self._apply_srt_retained_component_caps(constraint_spec)
         if waste_actuator.fixed:
             waste_actuator.unfix()
         waste_concentration = sum((self._port_concentration(waste_port, component) for component in components))
@@ -1787,62 +1786,6 @@ class ModelBuilder:
                 design_parameters['target_srt_days'] = target_days_float
             if build_seed is not None:
                 design_parameters['srt_waste_split_seed'] = build_seed
-
-    def _apply_srt_retained_component_caps(self, constraint_spec: Dict[str, Any]) -> None:
-        """Apply explicit retained-stream concentration caps from an SRT spec.
-
-        These are variable bounds, not extra equations, so the finite-SRT free+row
-        swap remains DOF-neutral. The caps keep biomass-retaining recycle templates
-        out of the unphysical retained-solids basin that the old fixed split could
-        force (especially inert ``X_I``).
-        """
-        raw_caps = constraint_spec.get('retained_component_caps_kg_m3') or constraint_spec.get('component_caps_kg_m3') or {}
-        if not isinstance(raw_caps, dict) or not raw_caps:
-            return
-        caps: Dict[str, float] = {}
-        for component, cap in raw_caps.items():
-            try:
-                cap_value = float(cap)
-            except (TypeError, ValueError):
-                continue
-            if cap_value > 0:
-                caps[str(component)] = cap_value
-        if not caps:
-            return
-
-        def _set_cap(var: Any, cap_value: float) -> None:
-            try:
-                existing = var.ub
-                if existing is None or float(existing) > cap_value:
-                    var.setub(cap_value)
-            except Exception:
-                pass
-        for unit_id in constraint_spec.get('reactor_units') or []:
-            unit = self._units.get(str(unit_id))
-            if unit is None:
-                continue
-            for component, cap_value in caps.items():
-                try:
-                    _set_cap(self._outlet_concentration(unit, component), cap_value)
-                except Exception:
-                    continue
-        retained_streams = constraint_spec.get('retained_streams') or []
-        if not isinstance(retained_streams, list):
-            return
-        for stream in retained_streams:
-            if not isinstance(stream, dict):
-                continue
-            unit = self._units.get(str(stream.get('unit')))
-            if unit is None:
-                continue
-            port = getattr(unit, str(stream.get('port')), None)
-            if port is None:
-                continue
-            for component, cap_value in caps.items():
-                try:
-                    _set_cap(self._port_concentration(port, component), cap_value)
-                except Exception:
-                    continue
 
     def _srt_waste_actuator(self, waste_unit: Any, waste_port_name: str) -> Optional[Any]:
         """Return the WAS split fraction when the waste port is splitter-owned."""
