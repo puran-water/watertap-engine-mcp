@@ -1207,7 +1207,7 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
     retained_scale = None
     through = 1.0 + float(retention['recycle_ratio']) if retained else 1.0
 
-    def start(buffer_share, *, sulfur_iron_build=None, warm_from=None, lam=None, warm_values=None, retained_from=None):
+    def start(buffer_share, *, pairs_from_start=True, sulfur_iron_build=None, warm_from=None, lam=None, warm_values=None, retained_from=None):
         """Build the preset at the dilute start with ``buffer_share`` of the net strong-cation excess, and run the
         server's hygiene pipeline on it; (model, builder, units, digester, applied contents) or None.
 
@@ -1266,6 +1266,9 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
             ok, message = _warm_from_values(pipeline, model, mapped)
             stage = 'warm_start_from_previous_answer'
         elif warm_from is None:
+            for reaction in digester.liquid_phase.reactions.values():
+                if hasattr(reaction, 'starts_without_ion_pairs'):
+                    reaction.pairs_from_start = pairs_from_start
             base = pipeline.run_all()
             ok, message = (bool(getattr(base, 'success', False)), str(getattr(base, 'message', '')))
             stage = 'hygiene_pipeline'
@@ -1412,8 +1415,8 @@ def solve_digester(*, flow_m3_d: float, temperature_k: float, adm1_feed: Dict[st
         lambda = 1; False when no start converged; a share whose walk loses the branch is recorded and the next one is
         tried (WALK_BUFFER_FALLBACK_FRACTION), and the last loss is raised when every share's walk lost it."""
         lost = None
-        for share in shares:
-            built_start = start(share, **kwargs)
+        for share, pairs in [(share, pairs) for pairs in (True, False) for share in shares]:
+            built_start = start(share, pairs_from_start=pairs, **kwargs)
             if built_start is None:
                 continue
             bind(built_start)
@@ -2003,9 +2006,10 @@ def _walk_oxidant_dose(digester, model, warm, oxidant_state, dose_steps, attempt
     zero_dose = _oxidant_view(digester, pyo)
     if capture:
         zero_dose[CASCADE_LIQUID_KEY] = _liquid_out(digester, pyo)
-    path, last = ([], 0.0)
-    for target in dose_steps:
-        trial, halvings = (target, 0)
+    path, last, first, pending = ([], 0.0, None, list(dose_steps))
+    while pending:
+        target = pending.pop(0)
+        trial, halvings, detour = (target, 0, False)
         while last < target:
             saved = _snapshot(model)
             flow.fix(trial * stated)
@@ -2019,11 +2023,22 @@ def _walk_oxidant_dose(digester, model, warm, oxidant_state, dose_steps, attempt
             flow.fix(last * stated)
             halvings += 1
             if halvings > OXIDANT_DOSE_MAX_HALVINGS:
+                if first is not None and len(path) > 1:
+                    _restore(first)
+                    path, first, detour = (path[:1], None, True)
+                    last, pending = (path[0]['dose_share'], [dose_steps[-1]])
+                    flow.fix(last * stated)
+                    attempts.append({'lambda': 1.0, 'stage': 'oxidant_dose_restart', 'dose_share': last})
+                    break
                 raise NativeDigestionRefusal(f"the oxidant dose could not be stepped past {last:g} of the stated flow (IPOPT {condition} at {trial:g} after {OXIDANT_DOSE_MAX_HALVINGS} halvings) on the methanogenic branch of the full feed; the dose is the caller's and is not reduced to fit")
             trial = last + 0.5 * (trial - last)
+        if detour:
+            continue
         after_step()
         view = _oxidant_view(digester, pyo)
         path.append({'dose_share': last, **{k: view[k] for k in ('pH', 'biogas_h2s_ppmv_dry')}, 'residual_o2_fraction_wet': float(pyo.value(digester.residual_o2_fraction[0])), 'biomass_kg_cod_m3': branch()['biomass_kg_cod_m3']})
+        if len(path) == 1:
+            first = _snapshot(model)
     if pyo.value(flow) != stated:
         raise NativeDigestionRefusal('the oxidant dose walk did not end on the stated flow')
     from watertap.core.solvers import get_solver

@@ -4224,6 +4224,13 @@ class FlowsheetInitializer:
                     self._unfix_port_state_data(dest_port)
                     self._blend_port_state(source_port, dest_port, 1.0)
                     self._normalize_gas_port_mole_fractions(dest_port)
+            for unit_id, unit in units.items():
+                skipped = unit_id not in last_results or last_results[unit_id].status == InitStatus.SKIPPED
+                if not skipped or not hasattr(unit, 'properties'):
+                    continue
+                result = self.initialize_unit(unit, unit_id, InitMethod.INITIALIZE, (state_args or {}).get(unit_id))
+                if result.status == InitStatus.FAILED:
+                    warnings.append(f"Boundary block '{unit_id}' did not initialise: {result.message}")
         finally:
             for block in tear_arc_blocks:
                 block.activate()

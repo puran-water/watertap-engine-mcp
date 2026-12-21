@@ -19,6 +19,7 @@ CLOSURE = 0.001
 ACTIVE_BIOMASS = ('X_AUT', 'X_H', 'X_PAO')
 ALKALINITY = 'S_ALK'
 _TRAIN = {R.FEED, R.MIXER, R.PRE_ANOXIC, R.AEROBIC, R.POST_ANOXIC, R.INTERNAL_RECYCLE_SPLITTER, R.INTERNAL_RECYCLE_PRESSURE, R.MBR_SEPARATOR, R.SECONDARY_CLARIFIER, R.SLUDGE_SPLITTER, R.RAS_PRESSURE}
+_REACTORS = (R.PRE_ANOXIC, R.AEROBIC, R.POST_ANOXIC)
 OXYGEN_HOLD_PER_D = 10000.0
 LEG_D = 20.0
 
@@ -44,11 +45,15 @@ class _Train:
         import numpy as np
         self.np, self.model, self.srt, self.mlr = (np, model, srt_days, float(mlr_ratio))
         self.ras = ras_ratio
-        one = {role: roles.single_unit(role, units) for role in _TRAIN}
+        one = {role: roles.single_unit(role, units) for role in _TRAIN - set(_REACTORS)}
         self.units = one
-        known = {id(unit) for unit in one.values() if unit is not None}
+        self.reactors = [units[stage.unit_id] for stage in roles.ordered_stages(_REACTORS, units)]
+        known = {id(unit) for unit in (*one.values(), *self.reactors) if unit is not None}
         stray = [name for name, unit in units.items() if id(unit) not in known and (not hasattr(unit, 'properties'))]
-        missing = [role.value for role in (R.FEED, R.MIXER, R.AEROBIC, R.SLUDGE_SPLITTER, R.RAS_PRESSURE) if one[role] is None]
+        missing = [role.value for role in (R.FEED, R.MIXER, R.SLUDGE_SPLITTER, R.RAS_PRESSURE) if one[role] is None]
+        aerobic = roles.units_for(R.AEROBIC, units)
+        if not aerobic:
+            missing.append(R.AEROBIC.value)
         if (one[R.MBR_SEPARATOR] is None) == (one[R.SECONDARY_CLARIFIER] is None):
             missing.append('one solids separator')
         if stray or missing:
@@ -57,15 +62,14 @@ class _Train:
             raise NotSettled('an internal recycle needs both its splitter and its pressure changer')
         if one[R.INTERNAL_RECYCLE_SPLITTER] is None:
             self.mlr = 0.0
-        self.reactors = [one[role] for role in (R.PRE_ANOXIC, R.AEROBIC, R.POST_ANOXIC) if one[role] is not None]
-        self.aerobic = self.reactors.index(one[R.AEROBIC])
-        outlet = self.state(one[R.AEROBIC], 'out')
+        self.aerobic = self._drawn_from(one[R.INTERNAL_RECYCLE_SPLITTER])
+        outlet = self.state(aerobic[0], 'out')
         if not hasattr(outlet, 'alkalinity'):
             raise NotSettled('only the stock ASM2d state (a separate alkalinity) is settled here')
         self.components = [*outlet.conc_mass_comp, ALKALINITY]
         self.size = len(self.components)
         per_kmol = _value(outlet.get_material_flow_terms('Liq', ALKALINITY)) / (_value(outlet.flow_vol) * _value(outlet.alkalinity))
-        block = one[R.AEROBIC].control_volume.reactions[0]
+        block = aerobic[0].control_volume.reactions[0]
         self.reactions = list(block.rate_expression)
         table = block.params.rate_reaction_stoichiometry
         self.nu = np.array([[_value(table[r, 'Liq', c]) if (r, 'Liq', c) in table else 0.0 for c in self.components] for r in self.reactions])
@@ -106,6 +110,14 @@ class _Train:
             if not all(slopes):
                 raise NotSettled(f'a rate row of {unit.local_name} does not define its rate')
             self.rows.append(([self.var(out, c) for c in self.components], bodies, np.array(slopes)))
+
+    def _drawn_from(self, splitter: Any) -> int:
+        if splitter is None:
+            return len(self.reactors) - 1
+        ahead = [k for k, unit in enumerate(self.reactors) if any((arc.ports[1].parent_block() is splitter for arc in unit.outlet.arcs(active=None)))]
+        if len(ahead) != 1:
+            raise NotSettled("the internal recycle is not drawn from one reactor's outlet")
+        return ahead[0]
 
     @staticmethod
     def state(unit: Any, side: str) -> Any:

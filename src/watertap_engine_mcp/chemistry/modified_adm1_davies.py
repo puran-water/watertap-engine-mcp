@@ -151,9 +151,10 @@ class DaviesADM1ReactionBlockData(Phase1ADM1ReactionBlockData):
         self.S_H_cons.set_value(balance + charge == 0)
         lhs, rhs = self.ionic_strength_balance.expr.args
         self.ionic_strength_balance.set_value(lhs == rhs + 0.5 * self.molar_to_molal * ionic)
+    pairs_from_start = False
 
     def starts_without_ion_pairs(self) -> bool:
-        return self._builds_ion_pairs_here()
+        return self._builds_ion_pairs_here() and (not self.pairs_from_start)
 
     def hold_ion_pairs_at_zero(self) -> None:
         """Start-up form: no pairs, every pairing metal and sulfate free (the phase-2 chemistry without pairs).
