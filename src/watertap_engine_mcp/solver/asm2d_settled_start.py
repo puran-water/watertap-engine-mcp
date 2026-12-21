@@ -19,6 +19,7 @@ CLOSURE = 0.001
 ACTIVE_BIOMASS = ('X_AUT', 'X_H', 'X_PAO')
 ALKALINITY = 'S_ALK'
 _TRAIN = {R.FEED, R.MIXER, R.PRE_ANOXIC, R.AEROBIC, R.POST_ANOXIC, R.INTERNAL_RECYCLE_SPLITTER, R.INTERNAL_RECYCLE_PRESSURE, R.MBR_SEPARATOR, R.SECONDARY_CLARIFIER, R.SLUDGE_SPLITTER, R.RAS_PRESSURE}
+OXYGEN_HOLD_PER_D = 10000.0
 LEG_D = 20.0
 
 class NotSettled(ValueError):
@@ -89,6 +90,7 @@ class _Train:
         self.biomass = [self.components.index(c) for c in ACTIVE_BIOMASS]
         self.oxygen = self.components.index('S_O2')
         self.aeration = [(k, _value(_scalar(unit.KLa)) * 24.0, _value(_scalar(unit.S_O_eq))) for k, unit in enumerate(self.reactors) if hasattr(unit, 'eq_mass_transfer')]
+        self.held = {k: self.oxygen_target(self.var(self.state(self.reactors[k], 'out'), 'S_O2')) for k, _, _ in self.aeration if not _scalar(self.reactors[k].KLa).fixed}
         self.rows = []
         for unit in self.reactors:
             block, out = (unit.control_volume.reactions[0], self.state(unit, 'out'))
@@ -112,6 +114,20 @@ class _Train:
     @staticmethod
     def var(state: Any, component: str) -> Any:
         return state.alkalinity if component == ALKALINITY else state.conc_mass_comp[component]
+
+    def oxygen_target(self, oxygen: Any) -> float:
+        """The oxygen that closes the reactor's own active target row."""
+        from pyomo.core.expr.visitor import identify_variables
+        from pyomo.environ import Constraint
+        from pyomo.util.calc_var_value import calculate_variable_from_constraint
+        rows = [row for row in self.model.component_data_objects(Constraint, active=True, descend_into=True) if 'process_constraint_do_target' in row.name and row.equality and any((v is oxygen for v in identify_variables(row.body)))]
+        if len(rows) != 1:
+            raise NotSettled(f'a free KLa needs one oxygen target; {len(rows)} hold {oxygen.name}')
+        before = oxygen.value
+        calculate_variable_from_constraint(oxygen, rows[0])
+        target = _value(oxygen)
+        oxygen.set_value(before, skip_validation=True)
+        return target
 
     def start(self) -> Any:
         return self.np.array([[_value(v) for v in row[0]] for row in self.rows]).ravel()
@@ -157,6 +173,16 @@ class _Train:
         return flow['mixed'] if k <= self.aerobic else flow['forward']
 
     def derivative(self, _t: float, values: Any) -> Any:
+        out = self.unaerated(values)
+        conc = self.np.clip(values, 0.0, None).reshape(out.shape)
+        for k, kla, saturation in self.aeration:
+            if k in self.held:
+                out[k, self.oxygen] = OXYGEN_HOLD_PER_D * (self.held[k] - conc[k, self.oxygen])
+            else:
+                out[k, self.oxygen] += kla * (saturation - conc[k, self.oxygen])
+        return out.ravel()
+
+    def unaerated(self, values: Any) -> Any:
         np = self.np
         conc = np.clip(values, 0.0, None).reshape(len(self.reactors), self.size)
         flow = self.flows(conc)
@@ -164,9 +190,7 @@ class _Train:
         for k, volume in enumerate(self.volumes):
             out[k] = self.through(k, flow) / volume * (upstream - conc[k]) + self.rates_per_d(k, conc[k]) @ self.nu
             upstream = conc[k]
-        for k, kla, saturation in self.aeration:
-            out[k, self.oxygen] += kla * (saturation - conc[k, self.oxygen])
-        return out.ravel()
+        return out
 
     def unrest(self, values: Any, derivative: Any=None) -> float:
         rate = self.derivative(0.0, values) if derivative is None else derivative
@@ -266,6 +290,12 @@ class _Train:
                 owned = getattr(unit[role], name, None) if unit[role] is not None else None
                 for variable in owned.values() if owned is not None else ():
                     _set(variable, number)
+        uptake = -self.unaerated(values)[:, self.oxygen]
+        for k, _, saturation in self.aeration:
+            if k in self.held:
+                if not saturation > self.held[k]:
+                    raise NotSettled(f'the oxygen target {self.held[k]:.3g} kg/m3 is not below saturation')
+                _set(_scalar(self.reactors[k].KLa), uptake[k] / (saturation - self.held[k]) / 24.0)
         for name, port, source in (('treated', getattr(separator, self.treated), treated), ('waste', sludge.waste, sludge.waste_state[0])):
             for product in self._products(port):
                 put(product, flow[name], [_value(self.var(source, c)) for c in self.components])

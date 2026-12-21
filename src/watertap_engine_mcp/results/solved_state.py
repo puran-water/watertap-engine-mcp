@@ -400,6 +400,7 @@ def _pct0(factor) -> float:
     """``_factor_to_pct`` with a None -> 0.0 floor (a missing factor = no inhibition)."""
     pct = _factor_to_pct(factor)
     return pct if pct is not None else 0.0
+NEGLIGIBLE_RATE_KG_M3_S = 1e-12
 
 def _monod(S, K):
     """Saturation factor S/(K+S); None if inputs missing."""
@@ -654,6 +655,7 @@ def _masm2d_process_health(rblock, unit_type: str) -> dict:
     def add(rxn: str, activity: float, attributes: dict[str, float]) -> None:
         name, category = _MASM2D_PROCESS_META[rxn]
         activity_clamped = min(max(activity, 0.0), 1.0)
+        attributes = {k: min(max(v, 0.0), 1.0) for k, v in attributes.items()}
         rows.append({'process': name, 'reaction_index': rxn, 'category': category, 'activity': activity_clamped, 'activity_raw': activity, 'inhibition_pct': _pct0(activity_clamped), 'process_rate': rate(rxn), 'factors': dict(attributes), 'attributes_pct': {k: _pct0(v) for k, v in attributes.items()}})
     add('R1', m(S_O2, KL_O2) * Xratio, {'O2': m(S_O2, KL_O2), 'X_ratio': Xratio})
     add('R2', (hL_NO3 if hL_NO3 is not None else 1.0) * off(KL_O2, S_O2) * m(S_NO3, KL_NO3) * Xratio, {'anoxic_env': off(KL_O2, S_O2) * m(S_NO3, KL_NO3), 'X_ratio': Xratio})
@@ -692,7 +694,7 @@ def _masm2d_process_health(rblock, unit_type: str) -> dict:
             return None
         predicted = mu * activity * X_val / 86400.0
         rel = abs(predicted - observed) / max(abs(observed), 1e-30)
-        return {'reaction': rxn, 'predicted_kg_m3_s': predicted, 'observed_kg_m3_s': observed, 'rel_error': rel, 'consistent': rel < 0.01}
+        return {'reaction': rxn, 'predicted_kg_m3_s': predicted, 'observed_kg_m3_s': observed, 'rel_error': rel, 'consistent': rel < 0.01 or abs(predicted - observed) < NEGLIGIBLE_RATE_KG_M3_S}
     rate_checks = [chk for chk in (_rate_check('R4', 'mu_H', X_H), _rate_check('R13', 'mu_PAO', X_PAO), _rate_check('R18', 'mu_AUT', X_AUT)) if chk is not None]
     active = [r for r in rows if r['category'] != 'lysis']
     inhibition_pcts = [r['inhibition_pct'] for r in active]
@@ -772,6 +774,7 @@ def _asm2d_stock_process_health(rblock, unit_type: str) -> dict:
     def add(rxn: str, activity: float, attributes: dict[str, float], extra: dict | None=None) -> None:
         name, category = _ASM2D_STOCK_PROCESS_META[rxn]
         activity_clamped = min(max(activity, 0.0), 1.0)
+        attributes = {k: min(max(v, 0.0), 1.0) for k, v in attributes.items()}
         row = {'process': name, 'reaction_index': rxn, 'category': category, 'activity': activity_clamped, 'activity_raw': activity, 'inhibition_pct': _pct0(activity_clamped), 'process_rate': rate(rxn), 'factors': dict(attributes), 'attributes_pct': {k: _pct0(v) for k, v in attributes.items()}}
         if extra:
             row.update(extra)
@@ -806,7 +809,7 @@ def _asm2d_stock_process_health(rblock, unit_type: str) -> dict:
             return None
         predicted = mu * activity * X_val / 86400.0
         rel = abs(predicted - observed) / max(abs(observed), 1e-30)
-        return {'reaction': rxn, 'predicted_kg_m3_s': predicted, 'observed_kg_m3_s': observed, 'rel_error': rel, 'consistent': rel < 0.01}
+        return {'reaction': rxn, 'predicted_kg_m3_s': predicted, 'observed_kg_m3_s': observed, 'rel_error': rel, 'consistent': rel < 0.01 or abs(predicted - observed) < NEGLIGIBLE_RATE_KG_M3_S}
     rate_checks = [chk for chk in (_rate_check('R4', 'mu_H', X_H), _rate_check('R13', 'mu_PAO', X_PAO), _rate_check('R18', 'mu_AUT', X_AUT)) if chk is not None]
     active = [r for r in rows if r['category'] not in ('lysis', 'precipitation', 'redissolution')]
     inhibition_pcts = [r['inhibition_pct'] for r in active]
