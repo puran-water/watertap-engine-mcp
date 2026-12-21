@@ -111,8 +111,6 @@ def _extract_solved_state(units: dict, unit_instances: dict, *, model=None) -> d
             solved_state['full_model_state'] = capture_model_state(model)
         except Exception as exc:
             solved_state['full_model_state'] = {'schema_version': 'watertap_full_model_state_error/v1', 'error': str(exc), 'governing_eligible': False}
-        from watertap_engine_mcp.results.equation_workbook import retain_requested_model
-        retain_requested_model(model, state=solved_state['full_model_state'])
     return solved_state
 
 def _bound_activity(var_data, *, tolerance: float=1e-07) -> dict:
