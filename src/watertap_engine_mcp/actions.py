@@ -6098,7 +6098,12 @@ def _retained_srt_similarity_start(*, session, design_targets, plant_flow_kld, s
     stone_session = session_manager.load(stone_id)
     stone_builder = ModelBuilder(stone_session)
     stone_model = stone_builder.build()
-    solved = HygienePipeline(stone_model, config, units=stone_builder.get_units(), session=stone_session).run_all()
+    stone_pipeline = HygienePipeline(stone_model, config, units=stone_builder.get_units(), session=stone_session)
+    solved = stone_pipeline.run_all()
+    if not (getattr(solved, 'success', False) and (stone_pipeline._digester_state or {}).get('is_healthy')):
+        blended, record['blend_start'] = _cstr_blend_start(session=stone_session, design_targets=stone, plant_flow_kld=flow, solver=solver, budget=budget)
+        if blended is not None:
+            _stone_builder, stone_model, _stone_pipeline, solved = blended
     if not getattr(solved, 'success', False):
         return (None, {**record, 'refused': f'stepping stone did not solve: {solved.message}'[:600]})
     values = {var.name: var.value for var in stone_model.component_data_objects(pyo.Var, descend_into=True) if not var.fixed and var.value is not None}
@@ -6112,6 +6117,32 @@ def _retained_srt_similarity_start(*, session, design_targets, plant_flow_kld, s
     if not ok:
         return (None, record)
     return ((builder, pipeline, seed['post_solve']), record)
+_BLEND_START_SKIPS = ('sulfur_iron', 'organic_sulfur', 'oxidant_inlet')
+
+def _cstr_blend_start(*, session, design_targets, plant_flow_kld, solver, budget):
+    """The blend start above: ((builder, model, pipeline, result), record), or (None, the record of why not)."""
+    import watertap_engine_mcp.native_digestion as nd
+    from watertap_engine_mcp.solver.pipeline import HygienePipeline, PipelineConfig
+    from watertap_engine_mcp.utils.model_builder import ModelBuilder
+    record = {'rule': f'native_digestion.RETAINED_BLEND_START_RULE: {nd.RETAINED_BLEND_START_RULE}'}
+    stated = [k for k in _BLEND_START_SKIPS if (design_targets or {}).get(k)]
+    if stated:
+        return (None, {**record, 'refused': f'not tried with {stated} stated'})
+    config = _universal_template_config(engine_template_name='adm1_cstr', basis=None, fractionation=None, design_targets=design_targets)
+    if plant_flow_kld and _universal_target_float(design_targets, 'feed_flow_m3_per_day', 'feed_flow_m3_d', 'flow_m3_d') is None:
+        config['feed_flow_m3_per_day'] = float(plant_flow_kld)
+    try:
+        solved = nd.solve_digester(flow_m3_d=config['feed_flow_m3_per_day'], temperature_k=config['feed_temperature_K'], adm1_feed={'conc_kg_m3': config['feed_conc_kg_m3'], 'cations_kmol_m3': config.get('feed_cations_kmol_m3', 0.0), 'anions_kmol_m3': config.get('feed_anions_kmol_m3', 0.0)}, volume_liquid_m3=config['volume_liquid_m3'], volume_vapor_m3=config['volume_vapor_m3'], evidence={k: design_targets[k] for k in ('sizing_reference', 'seed_bindings', 'sizing_outputs')}, continuation=nd.retained_blend_continuation(), budget_seconds=budget, engine_template_name='adm1_cstr')
+    except Exception as exc:
+        return (None, {**record, 'refused': f'{type(exc).__name__}: {exc}'[:600]})
+    builder = ModelBuilder(session)
+    model = builder.build()
+    pipeline = HygienePipeline(model, PipelineConfig(solver=solver or 'ipopt', max_wall_time_s=budget, allow_near_feasible_asm2d=False), units=builder.get_units(), session=session)
+    ok, message = nd._warm_from_values(pipeline, model, solved['warm_state']['values'])
+    record['message'] = message[:600]
+    if not ok or not (pipeline._digester_state or {}).get('is_healthy'):
+        return (None, {**record, 'refused': "the request's flowsheet did not land on a healthy basin from it"})
+    return ((builder, model, pipeline, pipeline.run_post_solve_diagnostics()), record)
 
 def _solve_built_adm1_session(*, session_id: str, template_label: str, requested_topology_template: str, plant_flow_kld: float, objective_spec: str, design_targets: Dict[str, Any], solver: Optional[str], convergence_budget_seconds: int, project_ref: str, plant_slug: str, workflow_run_id: Optional[str], started: float, topology_source: Optional[str]=None, mineral_chemistry_case: Optional[Dict[str, Any]]=None) -> 'SolveResult':
     """Solve an ALREADY-BUILT mADM1 digester session + classify the basin.
@@ -6156,6 +6187,12 @@ def _solve_built_adm1_session(*, session_id: str, template_label: str, requested
             solver_options = session.config.runtime_metadata.get('solver_options')
             pipeline = HygienePipeline(model, PipelineConfig(solver=solver or 'ipopt', solver_options=solver_options if isinstance(solver_options, dict) else {}, max_wall_time_s=budget, allow_near_feasible_asm2d=False), units=builder.get_units(), session=session)
             result = pipeline.run_all()
+            if template_label == 'adm1_cstr' and (not (result.success and (pipeline._digester_state or {}).get('is_healthy'))):
+                blended, blend_record = _cstr_blend_start(session=session, design_targets=design_targets, plant_flow_kld=plant_flow_kld, solver=solver, budget=budget)
+                blend_record['cold_answer'] = str((pipeline._digester_state or {}).get('classification') or result.message)[:300]
+                session.config.runtime_metadata['blend_start'] = blend_record
+                if blended is not None:
+                    builder, model, pipeline, result = blended
     except Exception as exc:
         report = _universal_infeasibility_report(model_family='adm1', solver_status='build_error', termination_condition='adm1_pipeline_error', message=f'ADM1 digester build/solve failed: {exc}', remediation=['Confirm the WaterTAP/IDAES environment and an HSL-grade IPOPT linear solver (ma27) are available for the stiff digester solve.'], diagnostic_basis={'error': str(exc), 'session_id': session_id})
         error_diagnostics: Dict[str, Any] = {'session_id': session_id, 'error': str(exc)}
@@ -6166,12 +6203,15 @@ def _solve_built_adm1_session(*, session_id: str, template_label: str, requested
     flowsheet_svg = _session_flowsheet_svg(session)
     from watertap_engine_mcp.chemistry.capability import shared_mineral_chemistry_capability
     chemistry_capability = shared_mineral_chemistry_capability()
-    base_diagnostics: Dict[str, Any] = {'session_id': session_id, 'analysis_mode': session.config.runtime_metadata.get('analysis_mode'), 'sizing_reference': (session.config.runtime_metadata.get('rating_geometry') or {}).get('sizing_reference'), 'geometry_identity': (result.details or {}).get('geometry_identity'), 'feed_basis': design_targets.get('_feed_basis'), **({'retained_srt_similarity_start': session.config.runtime_metadata['retained_srt_similarity_start']} if session.config.runtime_metadata.get('retained_srt_similarity_start') else {}), 'template': template_label, 'engine_template_name': template_label, 'family': 'adm1', 'objective_spec': objective_spec, 'digester_state': digester_state, 'adm1_guild_invasion': getattr(pipeline, '_adm1_guild_invasion', None), 'credibility': credibility, 'hydraulic_retention_time_days': design_parameters.get('hydraulic_retention_time_days'), 'digester_volume_liquid_m3': design_parameters.get('digester_volume_liquid_m3'), 'headspace_pressure_design_Pa': design_parameters.get('headspace_pressure_design_Pa'), 'pipeline_message': result.message, 'shared_mineral_chemistry': chemistry_capability}
+    base_diagnostics: Dict[str, Any] = {'session_id': session_id, 'analysis_mode': session.config.runtime_metadata.get('analysis_mode'), 'sizing_reference': (session.config.runtime_metadata.get('rating_geometry') or {}).get('sizing_reference'), 'geometry_identity': (result.details or {}).get('geometry_identity'), 'feed_basis': design_targets.get('_feed_basis'), **({'retained_srt_similarity_start': session.config.runtime_metadata['retained_srt_similarity_start']} if session.config.runtime_metadata.get('retained_srt_similarity_start') else {}), **({'blend_start': session.config.runtime_metadata['blend_start']} if session.config.runtime_metadata.get('blend_start') else {}), 'template': template_label, 'engine_template_name': template_label, 'family': 'adm1', 'objective_spec': objective_spec, 'digester_state': digester_state, 'adm1_guild_invasion': getattr(pipeline, '_adm1_guild_invasion', None), 'credibility': credibility, 'hydraulic_retention_time_days': design_parameters.get('hydraulic_retention_time_days'), 'digester_volume_liquid_m3': design_parameters.get('digester_volume_liquid_m3'), 'headspace_pressure_design_Pa': design_parameters.get('headspace_pressure_design_Pa'), 'pipeline_message': result.message, 'shared_mineral_chemistry': chemistry_capability}
     if topology_source is not None:
         base_diagnostics['topology_source'] = topology_source
     warnings: List[str] = []
     if isinstance(digester_state, dict):
         warnings.extend(digester_state.get('warnings', []) or [])
+    refused_start = (session.config.runtime_metadata.get('blend_start') or {}).get('refused')
+    if refused_start:
+        warnings.append(f'no healthy digester was found on this feed at this size from either start: {refused_start}')
     note = credibility.get('note') if isinstance(credibility, dict) else None
     if note:
         warnings.append(note)
@@ -6254,13 +6294,28 @@ def _adm1_feed_from_basis(*, feedstock_class, influent_basis, plant_flow_kld, ov
     from puran_mcp_support.engineering.heuristics.feedstock_classes.registry import get_feedstock_class
     from watertap_engine_mcp.templates.adm1 import DEFAULT_ADM1_FEED_CONC_KG_M3
     try:
-        from puran_mcp_support.engineering.heuristics.anaerobic.madm1_state_bridge import close_feed_charge, twin_influent_to_watertap_feed
+        from puran_mcp_support.engineering.heuristics.anaerobic.madm1_state_bridge import close_feed_charge, library_adm1_feed, twin_influent_to_watertap_feed
     except ImportError:
         return (None, "an influent_basis is fractionated into the ADM1 feed by the feedstock library's mADM1 bridge, which this installation does not carry; pass design_targets.feed_conc_kg_m3")
+    if (overrides or {}).get('cod_fraction_overrides'):
+        return (None, "cod_fraction_overrides are ASM2d fractions; pass an ADM1 feed's own split as design_targets.feed_conc_kg_m3")
     try:
-        spec = get_feedstock_class(feedstock_class)
+        spec = get_feedstock_class(str(feedstock_class).partition('@')[0])
     except KeyError:
-        return (None, f'an ADM1 influent_basis is fractionated by a registered feedstock_class; {feedstock_class!r} is not one')
+        spec = None
+    try:
+        stated = (spec or get_feedstock_class('agrowaste_cbg_digestate')).basis(flow_m3_d=float(plant_flow_kld), influent_basis=influent_basis, overrides=overrides)
+        library = library_adm1_feed(str(feedstock_class), cod_kg_m3=float(stated.COD or 0.0) / 1000.0, stated_kg_m3={key: None if getattr(stated, field, None) is None or field in stated.unmeasured_characteristics else float(getattr(stated, field)) / 1000.0 for key, field in (('n', 'TKN'), ('p', 'TP'), ('tan', 'NH4_N'))})
+    except ValueError as exc:
+        return (None, str(exc))
+    if library is not None:
+        bridged = twin_influent_to_watertap_feed(library['state'])
+        against = '; '.join((f'{key.upper()} {check['library_kg_m3']:.3g} against the stated {check['stated_kg_m3']:.3g} kg/m3' for key, check in library['checks'].items()))
+        rate = library['hydrolysis_rate_d']
+        lost = sorted(set(bridged.get('not_carried') or []) - {'cations_kmol_m3', 'anions_kmol_m3'})
+        return ({'feed_conc_kg_m3': {k: bridged['conc_kg_m3'].get(k, 0.0) for k in DEFAULT_ADM1_FEED_CONC_KG_M3}, 'feed_cations_kmol_m3': library['state']['cations_kmol_m3'], 'feed_anions_kmol_m3': library['state']['anions_kmol_m3'], '_feed_basis': f'influent_basis COD split by feedstock-library entry {library['entry_id']}@{library['case_id']} ({library['ts_kg_m3']:.4g} kg TS/m3), its own N, P and ions with it, {library['organic_acid_cod_kg_m3']:.3g} kg COD/m3 of its carbohydrate as the organic acid (acetate) that holds its cation excess' + (f"; the entry's {against}" if against else '') + (f"; its measured hydrolysis {rate:.3g} 1/d is not used here (this solve runs the kernel's own rates; a plant walk carries it)" if rate else '') + (f'; not carried by the engine: {lost}' if lost else '')}, None)
+    if spec is None:
+        return (None, f'an ADM1 influent_basis is fractionated by a registered feedstock_class or a feedstock-library entry; {feedstock_class!r} is neither')
     fractionation = spec.fractionate(flow_m3_d=float(plant_flow_kld), influent_basis=influent_basis, overrides=overrides)
     state = {k: float(v) for k, v in fractionation.adm1_state.items() if isinstance(v, (int, float)) and (not isinstance(v, bool))}
     bridged = twin_influent_to_watertap_feed(state)
@@ -6272,7 +6327,7 @@ def _adm1_feed_from_basis(*, feedstock_class, influent_basis, plant_flow_kld, ov
         closure = close_feed_charge(state, ph=getattr(basis, 'pH', None), temperature_c=temperature_c)
         ions = {k: closure[k] for k in ('cations_kmol_m3', 'anions_kmol_m3')}
         ions_basis = f'closed at pH {closure['ph']:g} by {closure['added']} kmol/m3 (FEED_CHARGE_RULE)'
-    return ({'feed_conc_kg_m3': {k: bridged['conc_kg_m3'].get(k, 0.0) for k in DEFAULT_ADM1_FEED_CONC_KG_M3}, 'feed_cations_kmol_m3': ions['cations_kmol_m3'], 'feed_anions_kmol_m3': ions['anions_kmol_m3'], '_feed_basis': f'influent_basis fractionated by feedstock class {spec.name!r}; strong ions {ions_basis}; not carried by the engine: {sorted(bridged.get('not_carried') or [])}'}, None)
+    return ({'feed_conc_kg_m3': {k: bridged['conc_kg_m3'].get(k, 0.0) for k in DEFAULT_ADM1_FEED_CONC_KG_M3}, 'feed_cations_kmol_m3': ions['cations_kmol_m3'], 'feed_anions_kmol_m3': ions['anions_kmol_m3'], '_feed_basis': f"influent_basis fractionated by feedstock class {spec.name!r} on the registry's one generic wastewater split (no feedstock-library composition); strong ions {ions_basis}; not carried by the engine: {sorted(bridged.get('not_carried') or [])}"}, None)
 
 def _solve_adm1_flowsheet(*, topology_template: str, plant_flow_kld: float, influent_basis: Optional[Dict[str, Any]], design_targets: Dict[str, Any], objective_spec: str, solver: Optional[str], convergence_budget_seconds: int, project_ref: str, plant_slug: str, workflow_run_id: Optional[str], started: float, mineral_chemistry_case: Optional[Dict[str, Any]], feedstock_class: Optional[str]=None, feedstock_overrides: Optional[Dict[str, Any]]=None) -> 'SolveResult':
     """Build + solve a WaterTAP ADM1 / mADM1 digester preset (roadmap A4 PR1).

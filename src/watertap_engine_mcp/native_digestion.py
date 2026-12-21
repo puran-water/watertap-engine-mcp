@@ -61,6 +61,7 @@ RETENTION_KEYS = ('recycle_ratio', 'particulate_passage', 'waste_flow_m3_per_day
 RETENTION_HELD_KEYS = ('recycle_ratio', 'particulate_passage', 'target_srt_days')
 RETAINED_SRT_SIMILARITY_START_RULE = "an SRT-held retained digester starts from adm1_cstr's answer at HRT = SRT (V' = SRT x Q), its solubles copied and its particulates scaled by V' / V (the same SRT carries the same solubles), then one warm solve at the stated passage with the SRT closure active"
 NATIVE_TEMPLATES = SINGLE_CSTR_TEMPLATES | KERNEL_TEMPLATES
+RETAINED_HELD_PASSAGE_START = 0.01
 
 def _retained_ids():
     from watertap_engine_mcp.templates.adm1 import RetainedCSTRTemplateUnits
@@ -391,26 +392,56 @@ def _retained_from_cstr(pipeline, model, units, values, retention, flow_m3_d, py
         if not getattr(result, 'success', False):
             return (False, f'retained start: {step.__name__} failed: {getattr(result, 'message', '')}', None)
     copied = _copy_shared_values(values, model)
-    seed = seed_retained_from_cstr(units, retention, flow_m3_d, pyo, particulate_scale=particulate_scale, volume_liquid_m3=volume_liquid_m3)
-    saved = _snapshot(model)
+    split = units[_retained_ids().settler].split_fraction
+    fresh = _snapshot(model)
     tried, condition = ([], None)
     closure, waste = (_srt_closure(model), units[_retained_ids().sludge].split_fraction[0, 'waste']) if particulate_scale is not None else (None, None)
-    for label, options in RETAINED_WARM_OPTION_SETS + (RETAINED_HELD_OPTION_SETS if closure is not None else ()):
-        _restore(saved)
-        if closure is not None:
-            closure.deactivate()
-            waste.fix()
-            rated = _solve(get_solver(options=dict(options)), model)
-            closure.activate()
-            waste.unfix()
-            tried.append(f'{label} (excess sludge held): {rated}')
-            if rated != 'optimal':
-                _restore(saved)
+
+    def solved_at(retained) -> tuple:
+        """The flowsheet seeded at ``retained`` and solved: ``(condition, seed)``."""
+        seeded = seed_retained_from_cstr(units, retained, flow_m3_d, pyo, particulate_scale=particulate_scale, volume_liquid_m3=volume_liquid_m3)
+        saved, ended = (_snapshot(model), None)
+        for label, options in RETAINED_WARM_OPTION_SETS + (RETAINED_HELD_OPTION_SETS if closure is not None else ()):
+            _restore(saved)
+            if closure is not None:
+                closure.deactivate()
+                waste.fix()
+                rated = _solve(get_solver(options=dict(options)), model)
                 closure.activate()
-        condition = _solve(get_solver(options=dict(options)), model)
-        tried.append(f'{label}: {condition}')
-        if condition == 'optimal':
-            break
+                waste.unfix()
+                tried.append(f'{label} (excess sludge held): {rated}')
+                if rated != 'optimal':
+                    _restore(saved)
+                    closure.activate()
+            ended = _solve(get_solver(options=dict(options)), model)
+            tried.append(f'{label}: {ended}')
+            if ended == 'optimal':
+                break
+        return (ended, seeded)
+    condition, seed = solved_at(retention)
+    passage = float(retention['particulate_passage'])
+    if condition != 'optimal' and closure is not None and (passage < RETAINED_HELD_PASSAGE_START):
+        _restore(fresh)
+        stated, soluble = (seed['stated_particulate_splits'], seed['soluble_split'])
+
+        def put(p):
+            for j, value in stated.items():
+                split[0, 'overflow', j].set_value(value if p == passage else soluble * p)
+        put(RETAINED_HELD_PASSAGE_START)
+        condition, _start_seed = solved_at({**retention, 'particulate_passage': RETAINED_HELD_PASSAGE_START})
+        held_to, ask = (RETAINED_HELD_PASSAGE_START, max(passage, RETAINED_HELD_PASSAGE_START / 2.0))
+        while condition == 'optimal' and held_to > passage:
+            last = _snapshot(model)
+            put(ask)
+            condition = next((c for c in (_solve(get_solver(options=dict(options)), model) for _label, options in RETAINED_WARM_OPTION_SETS) if c == 'optimal'), 'lost')
+            if condition == 'optimal':
+                held_to, ask = (ask, max(passage, ask / 2.0))
+            else:
+                _restore(last)
+                ask = math.sqrt(held_to * ask)
+                if ask < held_to * 0.98:
+                    condition = 'optimal'
+        tried.append(f'passage walked from {RETAINED_HELD_PASSAGE_START:g} to {held_to:.4g}')
     where = 'passage 1' if particulate_scale is None else f'the stated passage, particulates x {particulate_scale:.4g} (RETAINED_SRT_SIMILARITY_START_RULE)'
     start = f'retained start at {where} ({copied} values from the adm1_cstr answer; {'; '.join(tried)})'
     if condition != 'optimal':
